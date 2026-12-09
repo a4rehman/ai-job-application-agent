@@ -9,12 +9,30 @@ from app.core.errors import ErrorType, backoff_delay, classify_error, is_retryab
 from app.core.logging_config import logger
 
 
+# Query parameters that identify *which* job a URL points to. Everything
+# else (utm_*, ref, source, ...) is tracking noise and is dropped. Without
+# this allowlist every embedded Greenhouse posting on a company site
+# ("/jobs/search?gh_jid=123") normalized to the same URL and was discarded as
+# a duplicate.
+_IDENTIFYING_PARAMS = {"gh_jid", "jk", "jobid", "job_id", "jid", "posting_id"}
+
+
 def normalize_url(url: str) -> str:
     import re
+    from urllib.parse import parse_qsl, urlencode
+
     url = (url or "").strip()
-    url = re.sub(r'[#?&].*$', '', url)
-    url = url.rstrip('/')
-    return url.lower()
+    url = url.split("#", 1)[0]
+    base, _, query = url.partition("?")
+    base = base.rstrip("/")
+    kept = sorted(
+        (k.lower(), v)
+        for k, v in parse_qsl(query.lstrip("?&"), keep_blank_values=False)
+        if k.lower() in _IDENTIFYING_PARAMS
+    )
+    if kept:
+        base = f"{base}?{urlencode(kept)}"
+    return base.lower()
 
 
 class NormalizedJob(BaseModel):

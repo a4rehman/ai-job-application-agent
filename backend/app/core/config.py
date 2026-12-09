@@ -96,6 +96,22 @@ class Settings(BaseSettings):
     # When True, no cycle may ever submit: it can only prepare + request review.
     REQUIRE_HUMAN_APPROVAL: bool = True
     
+    # ATS job boards to follow (comma-separated board slugs). Examples:
+    #   GREENHOUSE_BOARDS=stripe,airbnb   (from boards.greenhouse.io/<slug>)
+    #   LEVER_COMPANIES=palantir          (from jobs.lever.co/<slug>)
+    #   ASHBY_BOARDS=ramp,notion          (from jobs.ashbyhq.com/<slug>)
+    GREENHOUSE_BOARDS: str = ""
+    LEVER_COMPANIES: str = ""
+    ASHBY_BOARDS: str = ""
+    # Only ingest postings whose title contains one of these (empty = all),
+    # and skip titles containing any excluded word.
+    ATS_TITLE_KEYWORDS: str = ""
+    ATS_EXCLUDE_KEYWORDS: str = ""
+
+    # Browser form filler (Greenhouse / Lever / Ashby hosted forms)
+    BROWSER_HEADLESS: bool = True
+    FORM_FILL_TIMEOUT_SECONDS: int = 60
+
     # Scheduler
     SCHEDULER_LOCK_TIMEOUT_SECONDS: int = 3600
     
