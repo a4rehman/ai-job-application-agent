@@ -1,8 +1,8 @@
 import asyncio
 from datetime import datetime, timezone
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, or_
+from sqlalchemy import select, or_, func
 from app.core.database import AsyncSessionLocal
 from app.core.errors import log_classified_error
 from app.core.logging_config import logger
@@ -49,6 +49,7 @@ class JobMonitorWorker:
 
             pending: List[Job] = []
             source_ids: List[int] = []
+            seen_in_batch: set = set()
             try:
                 raw_jobs = await source.fetch_jobs(limit=25)
                 for raw_job in raw_jobs:
@@ -58,18 +59,23 @@ class JobMonitorWorker:
 
                     total_discovered += 1
 
-                    # Duplicate Detection: SHA256 hash, normalized/exact URL, or (Title + Company)
-                    query = select(Job).where(
-                        or_(
-                            Job.description_hash == normalized.description_hash,
-                            (Job.normalized_url != "") & (Job.normalized_url == normalized.normalized_url),
-                            (Job.title.ilike(normalized.title.strip())) & (Job.company.ilike(normalized.company.strip()))
-                        )
-                    )
-                    existing = await db.execute(query)
-                    if existing.scalar_one_or_none():
+                    if not normalized.title.strip():
+                        logger.debug(f"[{source.name}] Skipping posting without a title")
+                        continue
+
+                    # In-batch dedupe: the same posting can appear twice in
+                    # one feed page; inserting both violated the unique hash
+                    # constraint and rolled back the whole source.
+                    batch_keys = JobMonitorWorker._dedupe_keys(normalized)
+                    if batch_keys & seen_in_batch:
                         total_duplicates += 1
                         continue
+
+                    if await JobMonitorWorker.find_existing_job(db, normalized) is not None:
+                        total_duplicates += 1
+                        seen_in_batch |= batch_keys
+                        continue
+                    seen_in_batch |= batch_keys
 
                     # Insert new Job
                     new_job = Job(
@@ -139,6 +145,36 @@ class JobMonitorWorker:
             "duplicates_skipped": total_duplicates,
             "job_ids": inserted_ids,
         }
+
+    @staticmethod
+    def _dedupe_keys(normalized: NormalizedJob) -> set:
+        keys = {
+            f"hash:{normalized.description_hash}",
+            f"tc:{normalized.title.strip().lower()}|{normalized.company.strip().lower()}",
+        }
+        if normalized.normalized_url:
+            keys.add(f"url:{normalized.normalized_url}")
+        return keys
+
+    @staticmethod
+    async def find_existing_job(db: AsyncSession, normalized: NormalizedJob) -> Optional[Job]:
+        """Return an already-stored job that is the same posting, if any.
+
+        Matches on description hash, normalized URL, or case-insensitive exact
+        (title, company). Uses ``func.lower`` equality instead of ``ILIKE`` so
+        ``%`` / ``_`` in a title are not treated as wildcards, and ``.first()``
+        so a posting that matches several stored rows never raises
+        ``MultipleResultsFound`` (which used to discard the whole source batch).
+        """
+        conditions = [
+            Job.description_hash == normalized.description_hash,
+            (func.lower(Job.title) == normalized.title.strip().lower())
+            & (func.lower(Job.company) == normalized.company.strip().lower()),
+        ]
+        if normalized.normalized_url:
+            conditions.append(Job.normalized_url == normalized.normalized_url)
+        res = await db.execute(select(Job).where(or_(*conditions)).limit(1))
+        return res.scalars().first()
 
     @staticmethod
     async def _set_source_config_health(db: AsyncSession, source_name: str, healthy: bool):

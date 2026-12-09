@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update
+from sqlalchemy import select, update, func
 from app.core.database import AsyncSessionLocal
 from app.core.config import settings
 from app.core.logging_config import logger
@@ -18,6 +18,7 @@ from app.job_sources import get_all_active_sources
 from app.workers.job_monitor_worker import job_monitor_worker
 from app.workers.job_analyzer_worker import job_analyzer_worker
 from app.services.application_executor import ApplicationExecutor
+from app.services.application_service import ApplicationService
 
 
 class AutomationPipeline:
@@ -158,25 +159,38 @@ class AutomationPipeline:
 
             today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
 
-            for job in high_match_jobs:
+            # Snapshot plain IDs: a rollback after one failed job expires every
+            # ORM instance in the session, and touching an expired attribute in
+            # async code raises MissingGreenlet for every job after it.
+            user_id_val = user.id
+            high_match_ids = [j.id for j in high_match_jobs]
+
+            for job_id in high_match_ids:
                 if prepared_count >= settings.MAX_APPLICATIONS_PER_RUN:
                     logger.info(f"Reached max applications per run limit ({settings.MAX_APPLICATIONS_PER_RUN}).")
                     break
 
                 # Daily safety limit check
-                daily_apps_res = await db.execute(
-                    select(Application).where(
-                        Application.user_id == user.id,
+                daily_count = await db.scalar(
+                    select(func.count(Application.id)).where(
+                        Application.user_id == user_id_val,
                         Application.created_at >= today_start,
                     )
                 )
-                if len(daily_apps_res.scalars().all()) >= settings.MAX_APPLICATIONS_PER_DAY:
+                if (daily_count or 0) >= settings.MAX_APPLICATIONS_PER_DAY:
                     logger.info(f"Reached daily application limit ({settings.MAX_APPLICATIONS_PER_DAY}).")
                     break
 
-                # Prepare application package
                 try:
-                    app = await ApplicationExecutor.prepare(db=db, user=user, job_id=job.id)
+                    job = await db.get(Job, job_id)
+                    if job is None or job.status != JobStatus.HIGH_MATCH:
+                        continue
+
+                    app = await ApplicationExecutor.prepare(db=db, user=user, job_id=job_id)
+                    if app.status in ApplicationService.LOCKED_STATES:
+                        # Duplicate-apply guard returned an existing finished application.
+                        logger.info(f"Job #{job_id} already has application #{app.id} ({app.status}); skipping.")
+                        continue
                     prepared_count += 1
 
                     # Automation Mode handling:
@@ -184,7 +198,7 @@ class AutomationPipeline:
                     if auto_mode in ("SAFE_MODE", "ASSISTED_MODE") or is_dry:
                         app.status = ApplicationStatus.REVIEW_REQUESTED
                         await notification_service.notify_human_review_required(
-                            db=db, user_id=user.id, company=job.company,
+                            db=db, user_id=user_id_val, company=job.company,
                             role=job.title, app_id=app.id, score=job.match_score
                         )
                     elif auto_mode == "AUTHORIZED_AUTO_MODE":
@@ -198,10 +212,18 @@ class AutomationPipeline:
                                 email_app_count += 1
                         elif sub_res.get("status") == ApplicationStatus.FAILED:
                             failed_count += 1
+                    await db.commit()
 
                 except Exception as prep_err:
-                    logger.error(f"Error preparing application for Job #{job.id}: {prep_err}")
+                    logger.error(
+                        f"Error preparing application for Job #{job_id}: {prep_err}",
+                        exc_info=True,
+                    )
                     failed_count += 1
+                    await db.rollback()
+                    # Re-load the user so later iterations do not touch an
+                    # expired instance.
+                    user = await db.get(User, user_id_val)
 
             self.metrics["applications_prepared"] = prepared_count
             self.metrics["applications_submitted"] = submitted_count

@@ -18,6 +18,14 @@ from app.core.logging_config import logger
 class ApplicationService:
     """Orchestrates the full application preparation pipeline."""
 
+    # States in which an application must not be regenerated or reset.
+    LOCKED_STATES = ApplicationStatus.terminal_states() | {
+        ApplicationStatus.APPROVED,
+        ApplicationStatus.SUBMISSION_STARTED,
+        ApplicationStatus.SUBMITTING,
+        ApplicationStatus.READY_TO_SUBMIT,
+    }
+
     @staticmethod
     async def prepare_application(
         db: AsyncSession,
@@ -31,6 +39,20 @@ class ApplicationService:
         job = job_q.scalar_one_or_none()
         if not job:
             raise ValueError(f"Job {job_id} not found")
+
+        # Duplicate-apply guard: never re-open an application that was already
+        # submitted, approved, or otherwise finalised. Re-preparing used to reset
+        # such rows to PENDING_APPROVAL, which let the same job be sent twice.
+        existing_q = await db.execute(
+            select(Application).where(Application.job_id == job.id, Application.user_id == user.id)
+        )
+        existing_app = existing_q.scalars().first()
+        if existing_app is not None and existing_app.status in ApplicationService.LOCKED_STATES:
+            logger.info(
+                f"Application #{existing_app.id} for job #{job.id} is {existing_app.status}; "
+                "not re-preparing (duplicate-apply guard)."
+            )
+            return existing_app
 
         # Fetch profile
         prof_q = await db.execute(select(UserProfile).where(UserProfile.user_id == user.id))
@@ -224,20 +246,20 @@ class ApplicationService:
 
         from datetime import datetime, timezone
 
+        if application.status in ApplicationStatus.terminal_states():
+            # Already submitted/closed: approval is a no-op, never a regression.
+            return application
+
+        # Approval means "cleared to submit", not "submitted". Marking it
+        # APPLIED here recorded applications that were never sent; the
+        # submitter (or /mark-submitted for manual portals) sets APPLIED.
         application.is_user_approved = True
         application.approved_at = datetime.now(timezone.utc)
-        application.status = ApplicationStatus.APPLIED
-        application.applied_at = datetime.now(timezone.utc)
+        application.status = ApplicationStatus.APPROVED
         if edited_cover_letter:
             application.cover_letter_text = edited_cover_letter
         if notes:
             application.notes = notes
-
-        # Update job status
-        job_q = await db.execute(select(Job).where(Job.id == application.job_id))
-        job = job_q.scalar_one_or_none()
-        if job:
-            job.status = JobStatus.APPLIED
 
         await db.commit()
         await db.refresh(application)

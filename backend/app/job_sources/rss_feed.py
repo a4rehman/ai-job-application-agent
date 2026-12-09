@@ -4,6 +4,7 @@ from typing import List, Dict, Any, Optional
 import feedparser
 import httpx
 from app.job_sources.base import JobSource, NormalizedJob
+from app.core.logging_config import logger
 
 
 def _extract_experience_years(text: str) -> float:
