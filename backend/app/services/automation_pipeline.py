@@ -225,6 +225,15 @@ class AutomationPipeline:
                     # expired instance.
                     user = await db.get(User, user_id_val)
 
+            # Phase 6b: Dispatch applications a human already approved
+            # ("APPROVE & DISPATCH"). Only with the master switch on and not in
+            # dry run; submit() re-checks both gates itself.
+            if not is_dry and settings.AUTO_SUBMIT_ENABLED:
+                d_sub, d_email, d_fail = await self._dispatch_approved(db, user_id_val)
+                submitted_count += d_sub
+                email_app_count += d_email
+                failed_count += d_fail
+
             self.metrics["applications_prepared"] = prepared_count
             self.metrics["applications_submitted"] = submitted_count
             self.metrics["email_applications"] = email_app_count
@@ -281,6 +290,38 @@ class AutomationPipeline:
                 "error": str(e),
                 "metrics": self.metrics,
             }
+
+    async def _dispatch_approved(self, db: AsyncSession, user_id: int):
+        """Submit human-approved applications, one at a time, failure-isolated."""
+        res = await db.execute(
+            select(Application.id).where(
+                Application.user_id == user_id,
+                Application.status == ApplicationStatus.APPROVED,
+                Application.is_user_approved == True,  # noqa: E712
+            ).order_by(Application.approved_at).limit(settings.MAX_APPLICATIONS_PER_RUN)
+        )
+        app_ids = [r[0] for r in res.all()]
+        submitted = emailed = failed = 0
+        for app_id in app_ids:
+            try:
+                app = await db.get(Application, app_id)
+                user = await db.get(User, user_id)
+                job = await db.get(Job, app.job_id) if app else None
+                if not app or not job or not user:
+                    continue
+                out = await ApplicationExecutor.submit(db=db, user=user, job=job, application=app, dry_run=False)
+                status = out.get("status")
+                logger.info(f"Dispatch app #{app_id}: {status} - {out.get('message', '')}")
+                if status in (ApplicationStatus.SUBMITTED, ApplicationStatus.EMAIL_SENT):
+                    submitted += 1
+                    emailed += status == ApplicationStatus.EMAIL_SENT
+                elif status in (ApplicationStatus.FAILED,) or not out.get("success", True):
+                    failed += 1
+            except Exception as e:
+                logger.error(f"Dispatch of application #{app_id} failed: {e}", exc_info=True)
+                failed += 1
+                await db.rollback()
+        return submitted, emailed, failed
 
     async def _record_scheduler_run(
         self,

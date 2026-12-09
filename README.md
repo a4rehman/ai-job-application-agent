@@ -33,6 +33,46 @@ safe dry-run cycles by default.
 
 ---
 
+## 🎯 Greenhouse, Lever & Ashby (discover + apply)
+
+Most tech companies host their careers pages on one of these three applicant
+tracking systems. Each publishes a free, public job-board API, so the agent can
+follow specific companies reliably (no scraping, no login):
+
+```env
+GREENHOUSE_BOARDS=stripe,airbnb      # job-boards.greenhouse.io/<slug>
+LEVER_COMPANIES=palantir             # jobs.lever.co/<slug>
+ASHBY_BOARDS=ramp,notion             # jobs.ashbyhq.com/<slug>
+ATS_TITLE_KEYWORDS=engineer,developer
+ATS_EXCLUDE_KEYWORDS=intern,director
+```
+
+Their hosted application forms need no account, so the agent can fill them from
+your profile and primary resume (`app/browser/ats_form_filler.py`). Fields are
+matched by their label text rather than brittle CSS selectors. The filler:
+
+* only enters data from your profile, and lists custom questions (sponsorship,
+  "why us", EEO, salary) for you instead of guessing answers;
+* stops at any visible CAPTCHA and never tries to solve it;
+* refuses to fill when a board redirects to a company's own careers site;
+* takes a screenshot of every filled form;
+* marks an application `SUBMITTED` only when a confirmation page is detected,
+  and otherwise marks it `NEEDS_ACTION` so it is never sent twice.
+
+It submits only applications you approved ("APPROVE & DISPATCH"), and only with
+`AUTO_SUBMIT_ENABLED=true` and `DRY_RUN=false`. From your own machine
+(first run `python -m playwright install chromium`):
+
+```bash
+cd backend
+python -m app.workers.apply_approved --list
+python -m app.workers.apply_approved --app-id 12 --preview   # fills a visible browser; you click Submit
+python -m app.workers.apply_approved --app-id 12 --submit    # tool submits (approved apps only)
+```
+
+LinkedIn Easy Apply, Indeed and Glassdoor are intentionally not automated:
+their terms forbid bots and accounts get restricted.
+
 ## 🏗️ Architecture
 
 ```

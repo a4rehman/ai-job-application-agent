@@ -281,6 +281,171 @@ class AuthorizedAPIApplicationExecutor:
         }
 
 
+class ATSBrowserApplicationExecutor:
+    """Fills (and, once approved, submits) hosted Greenhouse/Lever/Ashby forms.
+
+    Outcome mapping is deliberately conservative so nothing is ever reported
+    as sent that was not:
+      * confirmation page detected            -> SUBMITTED (job APPLIED)
+      * submit clicked, no confirmation seen  -> NEEDS_ACTION (check screenshot;
+                                                 never auto-retried, to avoid a
+                                                 double application)
+      * unanswered required questions/CAPTCHA -> NEEDS_ACTION with the list
+      * browser could not start               -> stays APPROVED, retried next
+                                                 cycle up to max_retries
+    """
+
+    @classmethod
+    async def _resume_path(cls, db: AsyncSession, user_id: int, resume_id: Optional[int]) -> str:
+        q = select(Resume).where(Resume.user_id == user_id)
+        q = q.where(Resume.id == resume_id) if resume_id else q.where(Resume.is_primary == True)  # noqa: E712
+        res = await db.execute(q.limit(1))
+        resume = res.scalars().first()
+        return resume.file_path if resume and resume.file_path else ""
+
+    @classmethod
+    async def execute(
+        cls,
+        db: AsyncSession,
+        user: User,
+        job: Job,
+        application: Application,
+        profile: UserProfile,
+        dry_run: bool = False,
+        fill_only: bool = False,
+        headless: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        from app.browser.ats_form_filler import ATSFormFiller, ApplicantData, detect_platform
+
+        platform = detect_platform(job.job_url) or "ats"
+        prev_state = application.status
+
+        if dry_run and not fill_only:
+            application.status = ApplicationStatus.REVIEW_REQUESTED
+            application.submission_method = "DRY_RUN_ATS"
+            db.add(ApplicationEvent(
+                application_id=application.id, event_type="ATS_FORM_DRY_RUN",
+                previous_state=prev_state, new_state=ApplicationStatus.REVIEW_REQUESTED,
+                actor="ATS_BROWSER_EXECUTOR",
+                details={"platform": platform, "url": job.job_url, "note": "DRY RUN - browser not opened"},
+            ))
+            await db.commit()
+            return {
+                "success": True, "status": "WOULD_SUBMIT_ATS", "application_id": application.id,
+                "message": f"DRY RUN: Would fill the {platform} form for {job.title} at {job.company}",
+            }
+
+        attempt_number = (application.retry_count or 0) + 1
+        attempt = ExecutionAttempt(
+            application_id=application.id, attempt_number=attempt_number,
+            idempotency_key=f"ATS-{user.id}-{job.id}-{attempt_number}",
+            submission_method=f"ATS_{platform.upper()}" + ("_FILL_ONLY" if fill_only else ""),
+            status="IN_PROGRESS", started_at=datetime.now(timezone.utc),
+        )
+        db.add(attempt)
+        application.last_attempt_at = datetime.now(timezone.utc)
+        await db.commit()
+
+        data = ApplicantData.from_profile(
+            profile, email=user.email,
+            resume_path=await cls._resume_path(db, user.id, application.resume_id),
+            cover_letter=application.cover_letter_text or "",
+        )
+
+        from app.browser.playwright_manager import open_isolated_browser
+        try:
+            async with open_isolated_browser(
+                headless=settings.BROWSER_HEADLESS if headless is None else headless
+            ) as page:
+                result = await ATSFormFiller().fill(
+                    page, job.job_url, data, submit=not fill_only,
+                    screenshot_name=f"app_{application.id}_{platform}",
+                )
+        except Exception as e:
+            # Infrastructure failure (no browser installed, crash): nothing was
+            # sent, so the application stays APPROVED and is retried later.
+            application.retry_count = attempt_number
+            attempt.status = "FAILED"
+            attempt.error_message = f"Browser unavailable: {e}"[:1000]
+            attempt.completed_at = datetime.now(timezone.utc)
+            exhausted = attempt_number >= (application.max_retries or settings.MAX_RETRIES)
+            if exhausted:
+                application.status = ApplicationStatus.NEEDS_ACTION
+                application.failure_reason = f"Browser could not start after {attempt_number} attempts: {e}"[:1000]
+            await db.commit()
+            logger.error(f"App #{application.id}: browser unavailable ({e}); retry {attempt_number}")
+            return {"success": False, "status": application.status, "application_id": application.id,
+                    "message": f"Browser unavailable: {e}"}
+
+        application.screenshot_path = result.screenshot_path or application.screenshot_path
+        attempt.completed_at = datetime.now(timezone.utc)
+        details = {
+            "platform": platform, "url": result.url, "filled": list(result.filled),
+            "resume_uploaded": result.resume_uploaded, "unfilled_required": result.unfilled_required,
+            "captcha": result.captcha_detected, "screenshot": result.screenshot_path,
+            "submitted": result.submitted, "confirmed": result.confirmed, "error": result.error,
+        }
+
+        if fill_only:
+            attempt.status = "SUCCESS" if not result.error else "FAILED"
+            attempt.error_message = result.summary()[:1000]
+            db.add(ApplicationEvent(
+                application_id=application.id, event_type="ATS_FORM_PREVIEW",
+                previous_state=prev_state, new_state=prev_state,
+                actor="ATS_BROWSER_EXECUTOR", details=details,
+            ))
+            await db.commit()
+            return {"success": not result.error, "status": "FILL_PREVIEW", "application_id": application.id,
+                    "message": result.summary(), "screenshot": result.screenshot_path, "details": details}
+
+        if result.submitted and result.confirmed:
+            new_state = ApplicationStatus.SUBMITTED
+            now = datetime.now(timezone.utc)
+            application.status = new_state
+            application.submitted_at = now
+            application.applied_at = now
+            application.submission_method = f"ATS_{platform.upper()}"
+            job.status = JobStatus.APPLIED
+            attempt.status = "SUCCESS"
+            attempt.external_reference = result.url[:255]
+            event_type = "ATS_APPLICATION_SUBMITTED"
+        else:
+            new_state = ApplicationStatus.NEEDS_ACTION
+            application.status = new_state
+            application.submission_method = f"ATS_{platform.upper()}_ASSISTED"
+            if result.submitted:
+                reason = ("Submit was clicked but no confirmation page was detected. "
+                          "Check the screenshot and your email before re-applying.")
+            else:
+                reason = "Form filled but not submitted: " + result.summary()
+            application.failure_reason = reason[:2000]
+            attempt.status = "FAILED"
+            attempt.error_message = reason[:1000]
+            event_type = "ATS_APPLICATION_NEEDS_ACTION"
+
+        db.add(ApplicationEvent(
+            application_id=application.id, event_type=event_type,
+            previous_state=prev_state, new_state=new_state,
+            actor="ATS_BROWSER_EXECUTOR", details=details,
+        ))
+        await db.commit()
+
+        if new_state == ApplicationStatus.NEEDS_ACTION:
+            await notification_service.create_notification(
+                db=db, user_id=user.id,
+                title=f"Finish your application: {job.title} at {job.company}",
+                message=f"{application.failure_reason}\nForm: {result.url}",
+                level=NotificationLevel.ACTION_REQUIRED,
+                link=f"/applications?id={application.id}",
+                event_type=NotificationEvent.APPLICATION_NEEDS_ACTION,
+            )
+        return {
+            "success": new_state == ApplicationStatus.SUBMITTED, "status": new_state,
+            "application_id": application.id, "message": result.summary(),
+            "screenshot": result.screenshot_path, "details": details,
+        }
+
+
 class ManualApplicationExecutor:
     """Prepares structured answers, resume download, and job portal link for manual completion."""
 
@@ -426,7 +591,9 @@ class ApplicationExecutor:
                 "Submission suppressed: AUTO_SUBMIT_ENABLED is False. "
                 "Falling back to dry-run behaviour."
             )
-        if not is_dry and settings.REQUIRE_HUMAN_APPROVAL:
+        if not is_dry and settings.REQUIRE_HUMAN_APPROVAL and not application.is_user_approved:
+            # Human approval is required and this application has not been
+            # approved: it may be prepared, never sent.
             logger.info("Human approval is required; suppressing unattended submission.")
             is_dry = True
 
@@ -460,7 +627,10 @@ class ApplicationExecutor:
             user_skills = [s.name for s in skills_res.scalars().all()]
 
             # 3. Determine routing based on application method
+            from app.browser.ats_form_filler import detect_platform
             method = (application.application_method or "").lower()
+            if method != "email" and detect_platform(job.job_url):
+                method = "ats_browser"
             if not method or method == "unknown":
                 if "email" in job.description.lower() or "@" in job.description:
                     method = "email"
@@ -471,6 +641,11 @@ class ApplicationExecutor:
                 res = await EmailApplicationExecutor.execute(
                     db=db, user=user, job=job, application=application,
                     profile=profile, user_skills=user_skills, dry_run=is_dry
+                )
+            elif method == "ats_browser":
+                res = await ATSBrowserApplicationExecutor.execute(
+                    db=db, user=user, job=job, application=application,
+                    profile=profile, dry_run=is_dry,
                 )
             elif method == "authorized_api":
                 res = await AuthorizedAPIApplicationExecutor.execute(
@@ -627,4 +802,4 @@ class ApplicationExecutor:
         return application
 
 
-application_executor = ApplicationExecutor()
+application_executor = ApplicationExecutor()

@@ -1,4 +1,5 @@
 import os
+from contextlib import asynccontextmanager
 from typing import Optional
 from app.core.config import settings
 from app.core.logging_config import logger
@@ -68,3 +69,26 @@ class PlaywrightManager:
 
 
 playwright_manager = PlaywrightManager()
+
+
+@asynccontextmanager
+async def open_isolated_browser(headless: bool = True):
+    """A fresh, throwaway Chromium page for one application.
+
+    Each application gets its own context so cookies or a half-filled form from
+    one company never leak into the next, and the browser is always closed even
+    if filling raises. Raises if Playwright or its browser is not installed
+    (run ``python -m playwright install chromium``).
+    """
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=headless)
+        try:
+            context = await browser.new_context(
+                viewport={"width": 1280, "height": 900}, locale="en-US",
+            )
+            page = await context.new_page()
+            yield page
+        finally:
+            await browser.close()
