@@ -25,8 +25,8 @@ class GeminiProvider:
 
     def __init__(self):
         self._api_key = settings.GEMINI_API_KEY.strip() if settings.GEMINI_API_KEY else ""
-        self._model_name = settings.GEMINI_MODEL or "gemini-2.5-flash"
-        self._embedding_model_name = settings.GEMINI_EMBEDDING_MODEL or "text-embedding-004"
+        self._model_name = settings.GEMINI_MODEL or "gemini-3.5-flash-lite"
+        self._embedding_model_name = settings.GEMINI_EMBEDDING_MODEL or "gemini-embedding-001"
         self._genai_client = None
         self._init_client()
 

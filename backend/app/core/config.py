@@ -40,8 +40,8 @@ class Settings(BaseSettings):
     
     # Google Gemini AI Decision Engine
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
-    GEMINI_EMBEDDING_MODEL: str = "text-embedding-004"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_TEMPERATURE: float = 0.1
     
     # Legacy / Alternative AI Engine Configuration
