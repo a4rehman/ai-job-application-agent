@@ -124,7 +124,13 @@ def run_async(coro):
 async def _verify_auth(password_input: str) -> bool:
     """Verifies user login against secrets hash or active database admin account."""
     # Check Streamlit Secrets / Environment variable APP_PASSWORD_HASH
-    secret_hash = getattr(st, "secrets", {}).get("APP_PASSWORD_HASH", "") or os.getenv("APP_PASSWORD_HASH", "")
+    # st.secrets raises when no secrets.toml exists (normal for local runs),
+    # so fall back to the environment variable instead of crashing.
+    try:
+        secret_hash = st.secrets.get("APP_PASSWORD_HASH", "")
+    except Exception:
+        secret_hash = ""
+    secret_hash = secret_hash or os.getenv("APP_PASSWORD_HASH", "")
     if secret_hash:
         try:
             if verify_password(password_input, secret_hash):
