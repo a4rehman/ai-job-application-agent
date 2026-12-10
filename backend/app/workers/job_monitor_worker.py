@@ -8,7 +8,7 @@ from app.core.errors import log_classified_error
 from app.core.logging_config import logger
 from app.models.job import Job, JobSourceConfig, JobStatus, JobSourceHealth, SourceHealth
 from app.job_sources import get_all_active_sources
-from app.job_sources.base import NormalizedJob
+from app.job_sources.base import NormalizedJob, is_generic_location, locations_compatible
 from app.services.audit_service import audit_service
 
 
@@ -150,7 +150,8 @@ class JobMonitorWorker:
     def _dedupe_keys(normalized: NormalizedJob) -> set:
         keys = {
             f"hash:{normalized.description_hash}",
-            f"tc:{normalized.title.strip().lower()}|{normalized.company.strip().lower()}",
+            f"tc:{normalized.title.strip().lower()}|{normalized.company.strip().lower()}"
+            + ("" if is_generic_location(normalized.location) else f"|{normalized.location.strip().lower()}"),
         }
         if normalized.normalized_url:
             keys.add(f"url:{normalized.normalized_url}")
@@ -166,15 +167,27 @@ class JobMonitorWorker:
         so a posting that matches several stored rows never raises
         ``MultipleResultsFound`` (which used to discard the whole source batch).
         """
-        conditions = [
-            Job.description_hash == normalized.description_hash,
-            (func.lower(Job.title) == normalized.title.strip().lower())
-            & (func.lower(Job.company) == normalized.company.strip().lower()),
-        ]
+        conditions = [Job.description_hash == normalized.description_hash]
         if normalized.normalized_url:
             conditions.append(Job.normalized_url == normalized.normalized_url)
         res = await db.execute(select(Job).where(or_(*conditions)).limit(1))
-        return res.scalars().first()
+        hit = res.scalars().first()
+        if hit is not None:
+            return hit
+
+        # Same title at the same company is the same opening only when the
+        # locations agree (or one is generic like "Remote"): a role posted
+        # separately for London and New York is two openings.
+        res = await db.execute(
+            select(Job).where(
+                func.lower(Job.title) == normalized.title.strip().lower(),
+                func.lower(Job.company) == normalized.company.strip().lower(),
+            ).limit(50)
+        )
+        for candidate in res.scalars().all():
+            if locations_compatible(candidate.location, normalized.location):
+                return candidate
+        return None
 
     @staticmethod
     async def _set_source_config_health(db: AsyncSession, source_name: str, healthy: bool):

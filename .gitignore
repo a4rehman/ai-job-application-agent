@@ -61,3 +61,7 @@ backend/test_agent_suite.db
 # OS specific
 .DS_Store
 Thumbs.db
+
+# Shortlist CSV exports
+exports/
+backend/exports/

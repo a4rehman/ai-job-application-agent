@@ -77,6 +77,42 @@ def company_from_slug(slug: str) -> str:
     return " ".join(w.capitalize() for w in re.split(r"[-_]+", slug or "") if w) or slug
 
 
+_CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "₹": "INR", "¥": "JPY", "C$": "CAD", "A$": "AUD"}
+
+
+def parse_salary_summary(summary: str):
+    """Parse a published pay range like "$211.4K – $290.6K • Offers Equity".
+
+    Returns (min, max, currency) or (None, None, None). Hourly or ambiguous
+    text is not converted to an annual figure: it returns nothing instead.
+    """
+    text = (summary or "").strip()
+    if not text or re.search(r"/\s*(hr|hour)|per hour|hourly", text, re.IGNORECASE):
+        return None, None, None
+    m = re.search(
+        r"(C\$|A\$|[$€£₹¥]|\b[A-Z]{3}\s?)?\s*([\d.,]+)\s*([kKmM])?\s*[–\-—to]+\s*(?:C\$|A\$|[$€£₹¥]|[A-Z]{3}\s?)?\s*([\d.,]+)\s*([kKmM])?",
+        text,
+    )
+    if not m:
+        return None, None, None
+
+    def amount(num: str, suffix: str) -> float:
+        val = float(num.replace(",", ""))
+        mult = {"k": 1_000, "m": 1_000_000}.get((suffix or "").lower(), 1)
+        return val * mult
+
+    try:
+        lo = amount(m.group(2), m.group(3) or m.group(5))
+        hi = amount(m.group(4), m.group(5) or m.group(3))
+    except ValueError:
+        return None, None, None
+    sym = (m.group(1) or "").strip()
+    currency = _CURRENCY_SYMBOLS.get(sym, sym if re.fullmatch(r"[A-Z]{3}", sym) else "USD")
+    if lo > hi:
+        lo, hi = hi, lo
+    return lo, hi, currency
+
+
 def title_passes_filter(title: str, include: List[str], exclude: List[str]) -> bool:
     t = (title or "").lower()
     if exclude and any(x.lower() in t for x in exclude):
@@ -322,6 +358,10 @@ class AshbyBoardSource(_MultiCompanyATSSource):
             location = (raw.get("location") or "").strip()
             etype = (raw.get("employmentType") or "").lower()
             skills = extract_skills(desc)
+            comp = raw.get("compensation") or {}
+            sal_min, sal_max, currency = parse_salary_summary(
+                comp.get("compensationTierSummary") or comp.get("scrapeableCompensationSalarySummary") or ""
+            )
             return NormalizedJob(
                 title=raw["title"].strip(),
                 company=company_from_slug(slug),
@@ -331,6 +371,9 @@ class AshbyBoardSource(_MultiCompanyATSSource):
                     "PART_TIME" if "part" in etype else (
                         "INTERNSHIP" if "intern" in etype else "FULL_TIME")),
                 description=desc or raw["title"],
+                salary_min=sal_min,
+                salary_max=sal_max,
+                currency=currency or "USD",
                 job_url=raw.get("jobUrl") or f"https://jobs.ashbyhq.com/{slug}/{raw['id']}",
                 external_job_id=f"ashby:{slug}:{raw['id']}",
                 source_name=self.name,

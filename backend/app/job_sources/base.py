@@ -35,6 +35,20 @@ def normalize_url(url: str) -> str:
     return base.lower()
 
 
+_GENERIC_LOCATIONS = {"", "remote", "unspecified", "anywhere", "worldwide", "global", "n/a", "not specified"}
+
+
+def is_generic_location(location: Optional[str]) -> bool:
+    return (location or "").strip().lower() in _GENERIC_LOCATIONS
+
+
+def locations_compatible(a: Optional[str], b: Optional[str]) -> bool:
+    """True when two postings' locations could be the same opening."""
+    if is_generic_location(a) or is_generic_location(b):
+        return True
+    return (a or "").strip().lower() == (b or "").strip().lower()
+
+
 class NormalizedJob(BaseModel):
     title: str
     company: str
@@ -62,6 +76,12 @@ class NormalizedJob(BaseModel):
     def description_hash(self) -> str:
         """SHA-256 hash of normalized title, company, and description for deduplication."""
         seed = f"{self.title.strip().lower()}|{self.company.strip().lower()}|{self.description.strip()[:1000]}"
+        # The same role posted for two specific cities is two openings (two
+        # requisitions, often two hiring teams), so a specific location is part
+        # of the identity. Generic ones ("Remote", "Worldwide") are left out so
+        # hashes of remote postings stay what they were.
+        if not is_generic_location(self.location):
+            seed += f"|{self.location.strip().lower()}"
         return hashlib.sha256(seed.encode("utf-8")).hexdigest()
 
 class JobSource(ABC):

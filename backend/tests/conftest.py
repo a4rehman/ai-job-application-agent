@@ -1,4 +1,10 @@
 import os
+
+# Tests must never call real AI providers: a real key in backend/.env made the
+# suite slow and spent API quota. Environment variables override .env values,
+# and this runs before any app module loads settings.
+for _key in ("GEMINI_API_KEY", "OPENAI_API_KEY", "HF_TOKEN", "HUGGINGFACE_API_KEY", "HUGGINGFACE_TOKEN"):
+    os.environ[_key] = ""
 import pytest
 import asyncio
 from typing import AsyncGenerator
