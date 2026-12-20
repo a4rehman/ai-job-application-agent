@@ -1,4 +1,5 @@
-const API_BASE = '/api/v1';
+// Same-origin by default (nginx or the Vite dev server proxies /api).
+const API_BASE = import.meta.env.VITE_API_BASE || '/api/v1';
 
 function getHeaders(isJson = true) {
   const token = localStorage.getItem('token');
@@ -47,23 +48,13 @@ async function request(endpoint, options = {}) {
 
 export const api = {
   // Auth
-  login: async (email, password) => {
-    const formData = new URLSearchParams();
-    formData.append('username', email);
-    formData.append('password', password);
-    const res = await fetch(`${API_BASE}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: formData.toString(),
-    });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.detail || 'Login failed');
-    }
-    return res.json();
-  },
+  login: (email, password) =>
+    request('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
   register: (data) => request('/auth/register', { method: 'POST', body: JSON.stringify(data) }),
   getMe: () => request('/auth/me'),
+  getSignupConfig: () => request('/auth/signup-config'),
+  deleteAccount: (password) =>
+    request('/auth/me', { method: 'DELETE', body: JSON.stringify({ password }) }),
 
   // Profile & Resume
   getProfile: () => request('/profile'),
@@ -73,7 +64,18 @@ export const api = {
   uploadResume: (file) => {
     const formData = new FormData();
     formData.append('file', file);
-    return request('/profile/resume/upload', { method: 'POST', body: formData });
+    return request('/resume/upload', { method: 'POST', body: formData });
+  },
+  getPrimaryResume: () => request('/resume/primary'),
+  downloadResume: async (id, filename) => {
+    const res = await fetch(`${API_BASE}/resume/${id}/file`, { headers: getHeaders(false) });
+    if (!res.ok) throw new Error('Could not download the resume');
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename || 'resume';
+    a.click();
+    URL.revokeObjectURL(url);
   },
 
   // Jobs
@@ -115,5 +117,5 @@ export const api = {
   getFunnel: () => request('/analytics/funnel'),
   getNotifications: (params = {}) => request('/notifications'),
   markNotificationsRead: () => request('/notifications/read-all', { method: 'POST' }),
-  getAuditLogs: (params = {}) => request('/audit/logs'),
+  getAuditLogs: (params = {}) => request('/audit'),
 };

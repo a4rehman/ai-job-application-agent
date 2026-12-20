@@ -1,15 +1,25 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
-import { Zap, Lock, Mail, User, Sparkles, ShieldCheck } from 'lucide-react';
+import { Zap, Lock, Mail, User, Sparkles, ShieldCheck, KeyRound } from 'lucide-react';
 
 export function LoginPage() {
   const { login, register } = useAuth();
   const [isRegister, setIsRegister] = useState(false);
-  const [email, setEmail] = useState('alex.mercer@example.com');
-  const [password, setPassword] = useState('Secret123!');
-  const [fullName, setFullName] = useState('Alex Mercer');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [fullName, setFullName] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+  const [inviteRequired, setInviteRequired] = useState(true);
+  const [agreed, setAgreed] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    api.getSignupConfig()
+      .then((cfg) => setInviteRequired(Boolean(cfg?.invite_required)))
+      .catch(() => {});
+  }, []);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -17,7 +27,10 @@ export function LoginPage() {
     setError('');
     try {
       if (isRegister) {
-        await register(email, password, fullName);
+        if (!agreed) {
+          throw new Error('Please confirm you agree to how your data is used.');
+        }
+        await register(email, password, fullName, inviteCode.trim());
       } else {
         await login(email, password);
       }
@@ -43,7 +56,7 @@ export function LoginPage() {
             AI Job Application Agent
           </h2>
           <p className="text-xs text-slate-400">
-            Autonomous career search & human-in-the-loop application manager
+            Upload your resume and links. We find matching jobs and prepare applications for you to approve.
           </p>
         </div>
 
@@ -94,6 +107,8 @@ export function LoginPage() {
               <input
                 type="password"
                 required
+                minLength={isRegister ? 8 : undefined}
+                autoComplete={isRegister ? 'new-password' : 'current-password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
@@ -101,6 +116,40 @@ export function LoginPage() {
               />
             </div>
           </div>
+
+          {isRegister && inviteRequired && (
+            <div>
+              <label className="block text-slate-400 mb-1 font-medium">Invite Code</label>
+              <div className="relative">
+                <KeyRound className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" />
+                <input
+                  type="text"
+                  required
+                  value={inviteCode}
+                  onChange={(e) => setInviteCode(e.target.value)}
+                  placeholder="Ask the owner for an invite code"
+                  className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-slate-200 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+          )}
+
+          {isRegister && (
+            <label className="flex items-start gap-2 text-[11px] text-slate-400 leading-relaxed">
+              <input
+                type="checkbox"
+                checked={agreed}
+                onChange={(e) => setAgreed(e.target.checked)}
+                className="mt-0.5 accent-emerald-500"
+              />
+              <span>
+                I agree that my resume and profile are stored to find and prepare job applications for me,
+                that they are sent to an AI service (Google Gemini) for matching and writing, and that I review
+                and am responsible for every application sent in my name. I can delete my account and data at
+                any time from my profile.
+              </span>
+            </label>
+          )}
 
           <button
             type="submit"
@@ -130,12 +179,6 @@ export function LoginPage() {
           </button>
         </div>
 
-        {/* Demo Credentials hint */}
-        <div className="p-3 bg-slate-900/60 border border-slate-800 rounded-xl text-[11px] text-slate-400 space-y-1">
-          <p className="font-semibold text-slate-300">Demo Account Pre-filled:</p>
-          <p>Email: <span className="font-mono text-emerald-400">alex.mercer@example.com</span></p>
-          <p>Password: <span className="font-mono text-emerald-400">Secret123!</span></p>
-        </div>
       </div>
     </div>
   );

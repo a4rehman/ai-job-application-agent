@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import {
   User,
   Upload,
@@ -24,12 +25,21 @@ export function ProfilePage() {
   const [newSkillCategory, setNewSkillCategory] = useState('TECHNICAL');
   const [newSkillYears, setNewSkillYears] = useState(3);
   const [statusMsg, setStatusMsg] = useState('');
+  const [resume, setResume] = useState(null);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const { logout } = useAuth();
 
   const loadProfile = async () => {
     setLoading(true);
     try {
       const data = await api.getProfile();
       setProfile(data);
+      try {
+        setResume(await api.getPrimaryResume());
+      } catch {
+        setResume(null);
+      }
     } catch (err) {
       console.error('Failed to load profile:', err);
     } finally {
@@ -63,13 +73,28 @@ export function ProfilePage() {
     setUploadingResume(true);
     try {
       const result = await api.uploadResume(file);
-      setStatusMsg(`Resume parsed successfully! Extracted ${result.parsed_data?.skills?.length || 0} skills.`);
+      setStatusMsg(`Resume uploaded and parsed: ${result.parsed_json?.skills?.length || 0} skills found.`);
       loadProfile();
       setTimeout(() => setStatusMsg(''), 5000);
     } catch (err) {
       alert('Failed to parse resume: ' + err.message);
     } finally {
       setUploadingResume(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleDeleteAccount = async () => {
+    if (!deletePassword) return;
+    if (!window.confirm('Delete your account, resume and all application history? This cannot be undone.')) return;
+    setDeleting(true);
+    try {
+      await api.deleteAccount(deletePassword);
+      logout();
+    } catch (err) {
+      alert('Could not delete account: ' + err.message);
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -146,16 +171,22 @@ export function ProfilePage() {
           </label>
         </div>
 
-        {profile?.resume ? (
+        {resume ? (
           <div className="p-4 bg-slate-950 rounded-xl border border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400">
                 <FileText className="w-5 h-5" />
               </div>
               <div>
-                <p className="font-semibold text-slate-200 text-xs">{profile.resume.file_name}</p>
+                <button
+                  type="button"
+                  onClick={() => api.downloadResume(resume.id, resume.original_filename).catch((err) => alert(err.message))}
+                  className="font-semibold text-slate-200 text-xs hover:text-emerald-400 underline-offset-2 hover:underline"
+                >
+                  {resume.original_filename}
+                </button>
                 <p className="text-[11px] text-slate-500">
-                  Parsed: {new Date(profile.resume.created_at).toLocaleDateString()} • {profile.resume.file_type}
+                  Uploaded: {new Date(resume.created_at).toLocaleDateString()} • {resume.file_type}
                 </p>
               </div>
             </div>
@@ -298,6 +329,7 @@ export function ProfilePage() {
             <label className="block text-slate-400 mb-1">LinkedIn Profile URL</label>
             <input
               type="url"
+              placeholder="https://www.linkedin.com/in/your-name"
               value={profile?.linkedin_url || ''}
               onChange={(e) => setProfile({ ...profile, linkedin_url: e.target.value })}
               className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-slate-200 focus:outline-none focus:border-emerald-500"
@@ -305,11 +337,23 @@ export function ProfilePage() {
           </div>
 
           <div>
-            <label className="block text-slate-400 mb-1">GitHub / Portfolio URL</label>
+            <label className="block text-slate-400 mb-1">GitHub URL</label>
             <input
               type="url"
+              placeholder="https://github.com/your-name"
               value={profile?.github_url || ''}
               onChange={(e) => setProfile({ ...profile, github_url: e.target.value })}
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-slate-200 focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1">Portfolio / Website URL</label>
+            <input
+              type="url"
+              placeholder="https://your-site.com"
+              value={profile?.portfolio_url || ''}
+              onChange={(e) => setProfile({ ...profile, portfolio_url: e.target.value })}
               className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-slate-200 focus:outline-none focus:border-emerald-500"
             />
           </div>
@@ -336,6 +380,32 @@ export function ProfilePage() {
           </button>
         </div>
       </form>
+
+      {/* Delete account */}
+      <div className="glass-panel p-6 rounded-2xl space-y-3 border border-red-500/20">
+        <h3 className="text-sm font-bold text-red-300">Delete account</h3>
+        <p className="text-[11px] text-slate-400">
+          Permanently removes your account, resume files, profile, matches and application history.
+        </p>
+        <div className="flex flex-col sm:flex-row gap-2 text-xs">
+          <input
+            type="password"
+            placeholder="Confirm with your password"
+            value={deletePassword}
+            onChange={(e) => setDeletePassword(e.target.value)}
+            autoComplete="current-password"
+            className="flex-1 bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-slate-200 focus:outline-none focus:border-red-500"
+          />
+          <button
+            type="button"
+            onClick={handleDeleteAccount}
+            disabled={!deletePassword || deleting}
+            className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white font-semibold rounded-lg disabled:opacity-50"
+          >
+            {deleting ? 'Deleting...' : 'Delete my account'}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
