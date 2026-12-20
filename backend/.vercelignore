@@ -1,0 +1,9 @@
+tests/
+logs/
+uploads/
+browser_profiles/
+*.db
+.pytest_cache/
+__pycache__/
+run_tests.py
+Dockerfile
