@@ -30,24 +30,47 @@ async def upload_resume(
     db: AsyncSession = Depends(get_db),
 ):
     # Validate extension
-    filename = file.filename or "resume.pdf"
-    ext = filename.split(".")[-1].lower()
-    if ext not in ["pdf", "docx", "doc", "txt"]:
-        raise HTTPException(status_code=400, detail="Only PDF, DOCX, and TXT files are supported")
+    filename = os.path.basename(file.filename or "resume.pdf")[:200]
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in ("pdf", "docx", "txt"):
+        raise HTTPException(status_code=400, detail="Only PDF, DOCX and TXT files are supported")
 
-    # Generate safe unique filename
-    unique_id = str(uuid.uuid4())[:8]
-    safe_filename = f"resume_{current_user.id}_{unique_id}_{filename}"
-    file_path = os.path.join(settings.UPLOAD_DIR, safe_filename)
+    # Read at most the size limit (+1 byte to detect oversize files).
+    data = await file.read(settings.MAX_RESUME_BYTES + 1)
+    if len(data) > settings.MAX_RESUME_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Resume is larger than {settings.MAX_RESUME_BYTES // (1024 * 1024)} MB",
+        )
+    if not data:
+        raise HTTPException(status_code=400, detail="The file is empty")
+    # Check the contents match the extension, so a renamed file can't slip in.
+    if ext == "pdf" and not data.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="This file is not a valid PDF")
+    if ext == "docx" and not data.startswith(b"PK"):
+        raise HTTPException(status_code=400, detail="This file is not a valid DOCX")
 
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    content_types = {
+        "pdf": "application/pdf",
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "txt": "text/plain",
+    }
 
-    # Extract raw text
+    # Extract raw text from a short-lived temp copy; the file itself is stored
+    # in the database, not on the server's disk.
+    import tempfile
+    tmp_path = ""
     try:
-        raw_text = resume_parser.extract_text_from_file(file_path=file_path, file_type=ext)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=f".{ext}") as tmp:
+            tmp.write(data)
+            tmp_path = tmp.name
+        raw_text = resume_parser.extract_text_from_file(file_path=tmp_path, file_type=ext)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to extract text from file: {e}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    file_path = f"db://resume/{uuid.uuid4().hex}"
 
     # AI structured parsing
     parsed_data = await resume_parser.parse_resume_content(raw_text=raw_text)
@@ -63,6 +86,8 @@ async def upload_resume(
         original_filename=filename,
         file_type=ext.upper(),
         file_path=file_path,
+        file_data=data,
+        content_type=content_types[ext],
         raw_text=raw_text,
         parsed_json=parsed_data.model_dump(),
         parsed_summary=parsed_data.summary or raw_text[:350],
@@ -114,6 +139,30 @@ async def upload_resume(
     )
 
     return resume
+
+@router.get("/{resume_id}/file")
+async def download_resume_file(
+    resume_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Download one of your own resume files."""
+    from fastapi.responses import Response
+    from sqlalchemy.orm import undefer
+    res = await db.execute(
+        select(Resume).options(undefer(Resume.file_data))
+        .where(Resume.id == resume_id, Resume.user_id == current_user.id)
+    )
+    resume = res.scalar_one_or_none()
+    if not resume or not resume.file_data:
+        raise HTTPException(status_code=404, detail="Resume file not found")
+    safe_name = "".join(c for c in resume.original_filename if c.isalnum() or c in "._- ") or "resume"
+    return Response(
+        content=resume.file_data,
+        media_type=resume.content_type or "application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
+
 
 @router.get("", response_model=List[ResumeResponse])
 async def list_resumes(

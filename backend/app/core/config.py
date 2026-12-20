@@ -1,8 +1,8 @@
 import os
 import secrets
-from typing import List, Union
-from pydantic import AnyHttpUrl, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from typing import Annotated, List, Union
+from pydantic import AnyHttpUrl, Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from cryptography.fernet import Fernet
 
 class Settings(BaseSettings):
@@ -15,10 +15,14 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     
     # Security
-    SECRET_KEY: str = os.getenv("SECRET_KEY", "insecure-dev-secret-key-job-agent-change-in-prod")
+    SECRET_KEY: str = Field(
+        default=os.getenv("SECRET_KEY", "insecure-dev-secret-key-job-agent-change-in-prod"),
+        validate_default=True,
+    )
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
-    FERNET_KEY: str = ""  # Generated dynamically if not provided in env
+    # Required in production; generated per process in development only.
+    FERNET_KEY: str = Field(default="", validate_default=True)
     
     # Database (TiDB Cloud / SQLite fallback)
     DATABASE_URL: str = "sqlite+aiosqlite:///./job_automation.db"
@@ -64,6 +68,21 @@ class Settings(BaseSettings):
     
     # Streamlit Auth & App Security
     APP_PASSWORD_HASH: str = ""  # bcrypt / argon2 hash for secure login gate
+
+    # Public sign-up. Closed by default: with ALLOW_PUBLIC_SIGNUP false, a new
+    # account needs one of the comma-separated SIGNUP_INVITE_CODES.
+    ALLOW_PUBLIC_SIGNUP: bool = False
+    SIGNUP_INVITE_CODES: str = ""
+    # Emails (comma-separated) that become admins when they register.
+    ADMIN_EMAILS: str = ""
+    PASSWORD_MIN_LENGTH: int = 8
+    # Login throttling: failed attempts allowed per email+IP per window.
+    LOGIN_MAX_FAILED_ATTEMPTS: int = 8
+    LOGIN_LOCKOUT_SECONDS: int = 900
+    # Users may trigger their own matching run at most this often.
+    USER_RUN_COOLDOWN_SECONDS: int = 600
+    # Resume uploads are stored in the database, capped at this size.
+    MAX_RESUME_BYTES: int = 5 * 1024 * 1024
     
     # Storage
     UPLOAD_DIR: str = "uploads"
@@ -116,7 +135,9 @@ class Settings(BaseSettings):
     SCHEDULER_LOCK_TIMEOUT_SECONDS: int = 3600
     
     # CORS
-    CORS_ORIGINS: List[str] = [
+    # NoDecode: let the validator below parse the raw env string, so a plain
+    # comma-separated value works instead of failing JSON decoding.
+    CORS_ORIGINS: Annotated[List[str], NoDecode] = [
         "http://localhost:5173",
         "http://localhost:3000",
         "http://127.0.0.1:5173",
@@ -140,27 +161,74 @@ class Settings(BaseSettings):
         extra="ignore"
     )
 
+    @field_validator("CORS_ORIGINS", mode="before")
+    def parse_cors_origins(cls, v):
+        # Accept a comma-separated string as well as a JSON list.
+        if isinstance(v, str):
+            if v.strip().startswith("["):
+                import json
+                return json.loads(v)
+            return [o.strip() for o in v.split(",") if o.strip()]
+        return v
+
     @field_validator("SECRET_KEY", mode="before")
     def validate_secret_key(cls, v, info):
         insecure_defaults = {
             "super-secret-key-change-in-production-job-agent-2026",
             "insecure-dev-secret-key-job-agent-change-in-prod",
+            "change-this-to-a-strong-random-secret-key-32-chars-min",
+            "default-secret-key-please-change-in-production",
             "secret",
             "",
         }
-        if v in insecure_defaults:
+        too_short = len(str(v or "")) < 32
+        if v in insecure_defaults or (too_short and _is_production(info)):
+            # A random per-process key would log every user out on each restart
+            # and break tokens across API replicas, so production refuses it.
+            if _is_production(info):
+                raise ValueError(
+                    "SECRET_KEY must be set to a random value of at least 32 characters in production"
+                )
             return secrets.token_urlsafe(48)
         return v
 
     @field_validator("FERNET_KEY", mode="before")
-    def ensure_valid_fernet_key(cls, v):
+    def ensure_valid_fernet_key(cls, v, info):
         if not v or v == "dGVzdC1rZXktMzItYnl0ZXMtc3RyaW5nLWZvci1mZXJuZXQ=":
+            # A generated key makes everything encrypted earlier unreadable.
+            if _is_production(info):
+                raise ValueError("FERNET_KEY must be set in production")
             return Fernet.generate_key().decode()
+        try:
+            Fernet(v.encode() if isinstance(v, str) else v)
+        except Exception as e:
+            raise ValueError(f"FERNET_KEY is not a valid Fernet key: {e}")
         return v
+
+    @property
+    def is_production(self) -> bool:
+        return self.ENVIRONMENT.lower() == "production"
+
+    @property
+    def invite_codes(self) -> List[str]:
+        return [c.strip() for c in self.SIGNUP_INVITE_CODES.split(",") if c.strip()]
+
+    @property
+    def admin_emails(self) -> List[str]:
+        return [e.strip().lower() for e in self.ADMIN_EMAILS.split(",") if e.strip()]
+
+
+def _is_production(info) -> bool:
+    env = (info.data or {}).get("ENVIRONMENT") or os.getenv("ENVIRONMENT", "")
+    return str(env).lower() == "production"
 
 settings = Settings()
 
-# Ensure directories exist
-os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-os.makedirs(settings.BROWSER_DATA_DIR, exist_ok=True)
-os.makedirs(settings.SCREENSHOTS_DIR, exist_ok=True)
+# Ensure directories exist. Serverless hosts (e.g. Vercel) have a read-only
+# code directory; resumes live in the database, so a missing local dir must
+# not stop the API from starting.
+for _dir in (settings.UPLOAD_DIR, settings.BROWSER_DATA_DIR, settings.SCREENSHOTS_DIR):
+    try:
+        os.makedirs(_dir, exist_ok=True)
+    except OSError:
+        pass

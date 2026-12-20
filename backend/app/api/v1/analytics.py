@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
 from app.api.deps import get_db, get_current_user
 from app.models.user import User
-from app.models.job import Job, JobStatus
+from app.models.job import Job, JobMatch, JobStatus
 from app.models.application import Application, ApplicationStatus
 from app.models.audit import AuditLog
 from app.schemas.analytics import (
@@ -30,7 +30,9 @@ async def get_dashboard_analytics(
 
     # High-match jobs
     high_match = await db.execute(
-        select(func.count(Job.id)).where(Job.match_score >= 90.0)
+        select(func.count(JobMatch.id)).where(
+            JobMatch.user_id == current_user.id, JobMatch.overall_score >= 90.0
+        )
     )
     high_match_count = high_match.scalar() or 0
 
@@ -79,7 +81,11 @@ async def get_dashboard_analytics(
     total_jobs = await db.execute(select(func.count(Job.id)))
     total_jobs_count = total_jobs.scalar() or 0
 
-    avg_score_q = await db.execute(select(func.avg(Job.match_score)).where(Job.match_score > 0))
+    avg_score_q = await db.execute(
+        select(func.avg(JobMatch.overall_score)).where(
+            JobMatch.user_id == current_user.id, JobMatch.overall_score > 0
+        )
+    )
     avg_score = round(avg_score_q.scalar() or 0.0, 1)
 
     stats = DashboardStatsResponse(
@@ -101,8 +107,12 @@ async def get_dashboard_analytics(
     match_dist = []
     for label, lo, hi in ranges:
         cnt_q = await db.execute(
-            select(func.count(Job.id)).where(
-                and_(Job.match_score >= lo, Job.match_score < hi)
+            select(func.count(JobMatch.id)).where(
+                and_(
+                    JobMatch.user_id == current_user.id,
+                    JobMatch.overall_score >= lo,
+                    JobMatch.overall_score < hi,
+                )
             )
         )
         match_dist.append(MatchDistributionItem(range_label=label, count=cnt_q.scalar() or 0))

@@ -53,9 +53,15 @@ elif db_url.startswith("postgresql"):
     engine_kwargs["max_overflow"] = settings.DB_MAX_OVERFLOW
     engine_kwargs["pool_recycle"] = settings.DB_POOL_RECYCLE
     engine_kwargs["pool_pre_ping"] = True
-    if settings.DB_SSL_MODE:
+    pg_args: Dict[str, Any] = {}
+    if settings.DB_SSL_MODE and settings.DB_SSL_MODE != "disable":
         # asyncpg honours sslmode; "require" is Supabase's default posture.
-        engine_kwargs["connect_args"] = {"ssl": settings.DB_SSL_MODE}
+        pg_args["ssl"] = settings.DB_SSL_MODE
+    if ":6543" in db_url:
+        # Supabase's transaction pooler can't keep prepared statements.
+        pg_args["statement_cache_size"] = 0
+    if pg_args:
+        engine_kwargs["connect_args"] = pg_args
 else:
     # TiDB / MySQL connection tuning
     engine_kwargs["pool_size"] = settings.DB_POOL_SIZE
@@ -117,6 +123,10 @@ async def init_db():
 COLUMN_MIGRATIONS = [
     ("0001_job_matches_match_reasons", "job_matches", "match_reasons", "JSON"),
     ("0002_job_matches_confidence", "job_matches", "confidence", "FLOAT DEFAULT 0"),
+    # Resume files stored in the database (multi-user hosting).
+    ("0008_resumes_file_data", "resumes", "file_data",
+     {"postgresql": "BYTEA", "sqlite": "BLOB", "mysql": "LONGBLOB"}),
+    ("0009_resumes_content_type", "resumes", "content_type", "VARCHAR(100) DEFAULT ''"),
 ]
 
 INDEX_MIGRATIONS = [
@@ -177,6 +187,8 @@ async def run_migrations() -> int:
                 if column in existing:
                     await mark(version)
                     continue
+                if isinstance(coltype, dict):
+                    coltype = coltype.get(conn.dialect.name) or coltype["postgresql"]
                 await conn.execute(
                     text(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")
                 )

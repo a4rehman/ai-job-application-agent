@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.core.config import settings
 from app.core.logging_config import logger
+from app.models.user import User
 from app.models.notification import Notification, NotificationLevel, OutboundEmail
 from app.models.automation import AutomationSettings
 
@@ -81,7 +82,16 @@ class NotificationService:
         auto_settings = auto_res.scalar_one_or_none()
         channels = auto_settings.notification_channels if auto_settings else {"in_app": True, "email": True, "telegram": False}
 
-        to_email = recipient_override or settings.NOTIFICATION_EMAIL_TO or settings.SMTP_USER
+        # Each user's notifications go to their own address. The operator's
+        # NOTIFICATION_EMAIL_TO / Telegram chat only ever receive an admin's.
+        owner = await db.get(User, user_id) if user_id else None
+        is_admin = bool(owner and owner.is_admin)
+        if recipient_override:
+            to_email = recipient_override
+        elif is_admin:
+            to_email = settings.NOTIFICATION_EMAIL_TO or owner.email
+        else:
+            to_email = owner.email if owner else ""
 
         if delivery_sink is not None:
             delivery_sink.update({"in_app": True, "email": False, "telegram": False})
@@ -100,7 +110,7 @@ class NotificationService:
             if delivery_sink is not None:
                 delivery_sink["email"] = bool(email_record) and email_record.status == "SENT"
 
-        if channels.get("telegram", False) and settings.TELEGRAM_BOT_TOKEN and settings.TELEGRAM_CHAT_ID:
+        if is_admin and channels.get("telegram", False) and settings.TELEGRAM_BOT_TOKEN and settings.TELEGRAM_CHAT_ID:
             delivery_sink_ok = await NotificationService.send_telegram(f"*{title}*\n\n{message}\n{link}")
             if delivery_sink is not None:
                 delivery_sink["telegram"] = bool(delivery_sink_ok)

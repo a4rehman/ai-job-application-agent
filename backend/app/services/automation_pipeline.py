@@ -7,7 +7,7 @@ from sqlalchemy import select, update, func
 from app.core.database import AsyncSessionLocal
 from app.core.config import settings
 from app.core.logging_config import logger
-from app.models.job import Job, JobStatus, SchedulerRun, RunStatus
+from app.models.job import Job, JobMatch, JobStatus, SchedulerRun, RunStatus
 from app.models.user import User, UserProfile
 from app.models.application import Application, ApplicationStatus
 from app.models.automation import AutomationSettings
@@ -16,7 +16,7 @@ from app.services.notification_service import notification_service, Notification
 from app.services.audit_service import audit_service
 from app.job_sources import get_all_active_sources
 from app.workers.job_monitor_worker import job_monitor_worker
-from app.workers.job_analyzer_worker import job_analyzer_worker
+from app.workers.job_analyzer_worker import job_analyzer_worker, MatchDecision
 from app.services.application_executor import ApplicationExecutor
 from app.services.application_service import ApplicationService
 
@@ -84,8 +84,15 @@ class AutomationPipeline:
         user_id: Optional[int] = None,
         dry_run: Optional[bool] = None,
         mode: Optional[str] = None,
+        discover: bool = True,
     ) -> Dict[str, Any]:
-        """Execute the full automation cycle."""
+        """Execute one automation cycle.
+
+        Discovery is shared: new jobs are fetched once per cycle. Matching,
+        preparation and submission then run separately for each active user
+        (or only ``user_id`` when given), each within that user's own limits.
+        One user's failure is logged and the cycle moves on to the next user.
+        """
         is_dry = settings.DRY_RUN if dry_run is None else dry_run
         auto_mode = mode or settings.AUTOMATION_MODE or "SAFE_MODE"
 
@@ -94,7 +101,7 @@ class AutomationPipeline:
 
         logger.info("=" * 60)
         logger.info(f"AUTOMATION CYCLE START — Run ID: {self.run_id}")
-        logger.info(f"Mode: {auto_mode} | Dry Run: {is_dry}")
+        logger.info(f"Mode: {auto_mode} | Dry Run: {is_dry} | User: {user_id or 'all'}")
 
         try:
             # Phase 1: Acquire lock
@@ -103,141 +110,53 @@ class AutomationPipeline:
                 logger.info("Another automation cycle is already running. Skipping duplicate run.")
                 return {"status": RunStatus.SKIPPED, "reason": "duplicate_run"}
 
-            # Phase 2: Load active candidate profile
+            # Phase 2: Decide whose applications this cycle works on
             if user_id:
-                user_res = await db.execute(select(User).where(User.id == user_id, User.is_active == True))
+                user = await db.get(User, user_id)
+                if not user or not user.is_active:
+                    logger.warning("No active user found.")
+                    return {"status": RunStatus.INCOMPLETE, "reason": "no_user"}
+                prof_res = await db.execute(select(UserProfile).where(UserProfile.user_id == user_id))
+                profile = prof_res.scalar_one_or_none()
+                if not profile or not profile.full_name:
+                    logger.warning("User profile incomplete.")
+                    return {"status": RunStatus.INCOMPLETE, "reason": "profile_incomplete"}
+                user_ids = [user_id]
             else:
-                user_res = await db.execute(select(User).where(User.is_active == True).limit(1))
-            user = user_res.scalar_one_or_none()
+                user_ids = await job_analyzer_worker.active_user_ids(db)
+                if not user_ids:
+                    logger.warning("No active user found.")
+                    return {"status": RunStatus.INCOMPLETE, "reason": "no_user"}
 
-            if not user:
-                logger.warning("No active user found.")
-                return {"status": RunStatus.INCOMPLETE, "reason": "no_user"}
-
-            prof_res = await db.execute(select(UserProfile).where(UserProfile.user_id == user.id))
-            profile = prof_res.scalar_one_or_none()
-            if not profile or not profile.full_name:
-                logger.warning("User profile incomplete.")
-                return {"status": RunStatus.INCOMPLETE, "reason": "profile_incomplete"}
-
-            # Phase 3: Job Discovery & Deduplication
-            monitor_result = await job_monitor_worker.poll_all_sources(db=db)
-            # The monitor reports total_discovered (not total_fetched); reading
-            # the wrong key silently recorded 0 discovered jobs.
-            self.metrics["jobs_discovered"] = monitor_result.get(
-                "total_discovered", monitor_result.get("total_fetched", 0)
-            )
-            self.metrics["jobs_new"] = monitor_result.get("new_jobs_added", 0)
-            self.metrics["jobs_duplicate"] = monitor_result.get("duplicates_skipped", 0)
-
-            # Phase 4: Gemini Decision Engine Analysis
-            analyzed = await job_analyzer_worker.analyze_pending_jobs(db=db)
-            self.metrics["jobs_analyzed"] = analyzed
-
-            # Phase 5: Query Matches
-            high_match_res = await db.execute(
-                select(Job).where(Job.status == JobStatus.HIGH_MATCH)
-            )
-            high_match_jobs = high_match_res.scalars().all()
-            self.metrics["high_matches"] = len(high_match_jobs)
-
-            analyzed_res = await db.execute(
-                select(Job).where(Job.status == JobStatus.ANALYZED)
-            )
-            self.metrics["human_reviews"] = len(analyzed_res.scalars().all())
-
-            low_match_res = await db.execute(
-                select(Job).where(Job.status == JobStatus.LOW_MATCH)
-            )
-            self.metrics["low_matches"] = len(low_match_res.scalars().all())
-
-            # Phase 6: Prepare Applications for High Matches
-            prepared_count = 0
-            submitted_count = 0
-            email_app_count = 0
-            failed_count = 0
-
-            today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-
-            # Snapshot plain IDs: a rollback after one failed job expires every
-            # ORM instance in the session, and touching an expired attribute in
-            # async code raises MissingGreenlet for every job after it.
-            user_id_val = user.id
-            high_match_ids = [j.id for j in high_match_jobs]
-
-            for job_id in high_match_ids:
-                if prepared_count >= settings.MAX_APPLICATIONS_PER_RUN:
-                    logger.info(f"Reached max applications per run limit ({settings.MAX_APPLICATIONS_PER_RUN}).")
-                    break
-
-                # Daily safety limit check
-                daily_count = await db.scalar(
-                    select(func.count(Application.id)).where(
-                        Application.user_id == user_id_val,
-                        Application.created_at >= today_start,
-                    )
+            # Phase 3: Shared job discovery & deduplication (once per cycle)
+            if discover:
+                monitor_result = await job_monitor_worker.poll_all_sources(db=db)
+                # The monitor reports total_discovered (not total_fetched); reading
+                # the wrong key silently recorded 0 discovered jobs.
+                self.metrics["jobs_discovered"] = monitor_result.get(
+                    "total_discovered", monitor_result.get("total_fetched", 0)
                 )
-                if (daily_count or 0) >= settings.MAX_APPLICATIONS_PER_DAY:
-                    logger.info(f"Reached daily application limit ({settings.MAX_APPLICATIONS_PER_DAY}).")
-                    break
+                self.metrics["jobs_new"] = monitor_result.get("new_jobs_added", 0)
+                self.metrics["jobs_duplicate"] = monitor_result.get("duplicates_skipped", 0)
 
+            # Phases 4-6, once per user
+            self.metrics["users_processed"] = 0
+            self.metrics["users_failed"] = 0
+            for uid in user_ids:
                 try:
-                    job = await db.get(Job, job_id)
-                    if job is None or job.status != JobStatus.HIGH_MATCH:
-                        continue
-
-                    app = await ApplicationExecutor.prepare(db=db, user=user, job_id=job_id)
-                    if app.status in ApplicationService.LOCKED_STATES:
-                        # Duplicate-apply guard returned an existing finished application.
-                        logger.info(f"Job #{job_id} already has application #{app.id} ({app.status}); skipping.")
-                        continue
-                    prepared_count += 1
-
-                    # Automation Mode handling:
-                    # In SAFE_MODE or ASSISTED_MODE, keep application in REVIEW_REQUESTED for human approval
-                    if auto_mode in ("SAFE_MODE", "ASSISTED_MODE") or is_dry:
-                        app.status = ApplicationStatus.REVIEW_REQUESTED
-                        await notification_service.notify_human_review_required(
-                            db=db, user_id=user_id_val, company=job.company,
-                            role=job.title, app_id=app.id, score=job.match_score
+                    user_metrics = await self._run_for_user(db, uid, is_dry, auto_mode)
+                    for key, val in user_metrics.items():
+                        self.metrics[key] = self.metrics.get(key, 0) + val
+                    self.metrics["users_processed"] += 1
+                    if user_id is None and (user_metrics.get("high_matches_new") or user_metrics.get("applications_prepared")):
+                        await notification_service.notify_cycle_completed(
+                            db=db, user_id=uid, run_id=self.run_id, summary=user_metrics,
                         )
-                    elif auto_mode == "AUTHORIZED_AUTO_MODE":
-                        # Execute authorized submission (e.g. Email or API)
-                        sub_res = await ApplicationExecutor.submit(
-                            db=db, user=user, job=job, application=app, dry_run=False
-                        )
-                        if sub_res.get("status") in (ApplicationStatus.SUBMITTED, ApplicationStatus.EMAIL_SENT):
-                            submitted_count += 1
-                            if sub_res.get("status") == ApplicationStatus.EMAIL_SENT:
-                                email_app_count += 1
-                        elif sub_res.get("status") == ApplicationStatus.FAILED:
-                            failed_count += 1
-                    await db.commit()
-
-                except Exception as prep_err:
-                    logger.error(
-                        f"Error preparing application for Job #{job_id}: {prep_err}",
-                        exc_info=True,
-                    )
-                    failed_count += 1
+                except Exception as user_err:
+                    logger.error(f"Cycle for user #{uid} failed: {user_err}", exc_info=True)
+                    self.metrics["failures"] += 1
+                    self.metrics["users_failed"] += 1
                     await db.rollback()
-                    # Re-load the user so later iterations do not touch an
-                    # expired instance.
-                    user = await db.get(User, user_id_val)
-
-            # Phase 6b: Dispatch applications a human already approved
-            # ("APPROVE & DISPATCH"). Only with the master switch on and not in
-            # dry run; submit() re-checks both gates itself.
-            if not is_dry and settings.AUTO_SUBMIT_ENABLED:
-                d_sub, d_email, d_fail = await self._dispatch_approved(db, user_id_val)
-                submitted_count += d_sub
-                email_app_count += d_email
-                failed_count += d_fail
-
-            self.metrics["applications_prepared"] = prepared_count
-            self.metrics["applications_submitted"] = submitted_count
-            self.metrics["email_applications"] = email_app_count
-            self.metrics["failures"] = failed_count
 
             await db.commit()
 
@@ -245,20 +164,21 @@ class AutomationPipeline:
             finished_at = datetime.now(timezone.utc)
             run_status = await self._record_scheduler_run(
                 db=db,
-                user_id=user.id,
+                user_id=user_id,
                 started_at=started_at,
                 finished_at=finished_at,
             )
 
-            # Count only notifications that were genuinely delivered, never
-            # an assumed number.
-            delivery: Dict[str, bool] = {}
-            await notification_service.notify_cycle_completed(
-                db=db, user_id=user.id, run_id=self.run_id, summary=self.metrics,
-                delivery_sink=delivery,
-            )
-            if delivery.get("email") or delivery.get("telegram"):
-                self.metrics["notifications_sent"] += 1
+            if user_id is not None:
+                # Count only notifications that were genuinely delivered, never
+                # an assumed number.
+                delivery: Dict[str, bool] = {}
+                await notification_service.notify_cycle_completed(
+                    db=db, user_id=user_id, run_id=self.run_id, summary=self.metrics,
+                    delivery_sink=delivery,
+                )
+                if delivery.get("email") or delivery.get("telegram"):
+                    self.metrics["notifications_sent"] += 1
 
             logger.info(f"AUTOMATION CYCLE COMPLETED — Run ID: {self.run_id}")
             logger.info("=" * 60)
@@ -274,11 +194,12 @@ class AutomationPipeline:
                 f"Automation cycle failed with unhandled exception: {e}",
                 exc_info=True,
             )
+            await db.rollback()
             self.metrics["failures"] += 1
             finished_at = datetime.now(timezone.utc)
             await self._record_scheduler_run(
                 db=db,
-                user_id=user_id or 1,
+                user_id=user_id,
                 started_at=started_at,
                 finished_at=finished_at,
                 error=str(e),
@@ -290,6 +211,136 @@ class AutomationPipeline:
                 "error": str(e),
                 "metrics": self.metrics,
             }
+
+    async def _run_for_user(
+        self, db: AsyncSession, user_id: int, is_dry: bool, auto_mode: str
+    ) -> Dict[str, int]:
+        """Match, prepare and (if allowed) submit for one user."""
+        m = {
+            "jobs_analyzed": 0, "high_matches": 0, "high_matches_new": 0,
+            "human_reviews": 0, "low_matches": 0, "applications_prepared": 0,
+            "applications_submitted": 0, "email_applications": 0, "failures": 0,
+        }
+        user = await db.get(User, user_id)
+        if not user or not user.is_active:
+            return m
+
+        # Per-user settings: a paused user is skipped entirely.
+        auto_res = await db.execute(select(AutomationSettings).where(AutomationSettings.user_id == user_id))
+        auto_settings = auto_res.scalar_one_or_none()
+        if auto_settings is not None and auto_settings.is_scheduler_enabled is False:
+            logger.info(f"User #{user_id} has automation paused; skipping.")
+            return m
+        # A user's own settings can only make things stricter than the
+        # operator's global limits, never looser.
+        max_per_run = settings.MAX_APPLICATIONS_PER_RUN
+        max_per_day = settings.MAX_APPLICATIONS_PER_DAY
+        if auto_settings is not None:
+            if auto_settings.max_applications_per_run:
+                max_per_run = min(max_per_run, int(auto_settings.max_applications_per_run))
+            if auto_settings.max_daily_applications:
+                max_per_day = min(max_per_day, int(auto_settings.max_daily_applications))
+            if auto_settings.automation_mode in ("SAFE_MODE", "ASSISTED_MODE") or auto_settings.require_human_approval:
+                auto_mode = "SAFE_MODE" if auto_settings.automation_mode == "SAFE_MODE" else "ASSISTED_MODE"
+
+        # Phase 4: score new jobs against this user's profile
+        before = await db.scalar(
+            select(func.count(JobMatch.id)).where(
+                JobMatch.user_id == user_id, JobMatch.decision == MatchDecision.HIGH_MATCH
+            )
+        ) or 0
+        m["jobs_analyzed"] = await job_analyzer_worker.analyze_for_user(db, user_id)
+
+        # Phase 5: this user's match buckets
+        async def count(decision: str) -> int:
+            return await db.scalar(
+                select(func.count(JobMatch.id)).where(
+                    JobMatch.user_id == user_id, JobMatch.decision == decision
+                )
+            ) or 0
+        m["high_matches"] = await count(MatchDecision.HIGH_MATCH)
+        m["high_matches_new"] = max(0, m["high_matches"] - before)
+        m["human_reviews"] = await count(MatchDecision.HUMAN_REVIEW)
+        m["low_matches"] = await count(MatchDecision.LOW_MATCH)
+
+        # Phase 6: prepare applications for this user's high matches that
+        # don't have an application yet, best score first.
+        has_app = select(Application.job_id).where(Application.user_id == user_id)
+        hm_res = await db.execute(
+            select(JobMatch.job_id, JobMatch.overall_score)
+            .where(
+                JobMatch.user_id == user_id,
+                JobMatch.decision == MatchDecision.HIGH_MATCH,
+                JobMatch.job_id.notin_(has_app),
+            )
+            .order_by(JobMatch.overall_score.desc())
+        )
+        candidates = [(r[0], r[1]) for r in hm_res.all()]
+
+        today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        for job_id, score in candidates:
+            if m["applications_prepared"] >= max_per_run:
+                logger.info(f"User #{user_id}: reached max applications per run ({max_per_run}).")
+                break
+            daily_count = await db.scalar(
+                select(func.count(Application.id)).where(
+                    Application.user_id == user_id,
+                    Application.created_at >= today_start,
+                )
+            )
+            if (daily_count or 0) >= max_per_day:
+                logger.info(f"User #{user_id}: reached daily application limit ({max_per_day}).")
+                break
+
+            try:
+                job = await db.get(Job, job_id)
+                if job is None or job.status == JobStatus.REJECTED:
+                    continue
+
+                app = await ApplicationExecutor.prepare(db=db, user=user, job_id=job_id)
+                if app.status in ApplicationService.LOCKED_STATES:
+                    logger.info(f"Job #{job_id} already has application #{app.id} ({app.status}); skipping.")
+                    continue
+                m["applications_prepared"] += 1
+
+                if auto_mode in ("SAFE_MODE", "ASSISTED_MODE") or is_dry:
+                    app.status = ApplicationStatus.REVIEW_REQUESTED
+                    await notification_service.notify_human_review_required(
+                        db=db, user_id=user_id, company=job.company,
+                        role=job.title, app_id=app.id, score=score,
+                    )
+                elif auto_mode == "AUTHORIZED_AUTO_MODE":
+                    sub_res = await ApplicationExecutor.submit(
+                        db=db, user=user, job=job, application=app, dry_run=False
+                    )
+                    if sub_res.get("status") in (ApplicationStatus.SUBMITTED, ApplicationStatus.EMAIL_SENT):
+                        m["applications_submitted"] += 1
+                        if sub_res.get("status") == ApplicationStatus.EMAIL_SENT:
+                            m["email_applications"] += 1
+                    elif sub_res.get("status") == ApplicationStatus.FAILED:
+                        m["failures"] += 1
+                await db.commit()
+            except Exception as prep_err:
+                logger.error(
+                    f"Error preparing application for Job #{job_id} (user #{user_id}): {prep_err}",
+                    exc_info=True,
+                )
+                m["failures"] += 1
+                await db.rollback()
+                # Re-load the user so later iterations do not touch an
+                # expired instance.
+                user = await db.get(User, user_id)
+
+        # Phase 6b: dispatch applications this user already approved. Only with
+        # the master switch on and not in dry run; submit() re-checks both.
+        if not is_dry and settings.AUTO_SUBMIT_ENABLED:
+            d_sub, d_email, d_fail = await self._dispatch_approved(db, user_id)
+            m["applications_submitted"] += d_sub
+            m["email_applications"] += d_email
+            m["failures"] += d_fail
+
+        await db.commit()
+        return m
 
     async def _dispatch_approved(self, db: AsyncSession, user_id: int):
         """Submit human-approved applications, one at a time, failure-isolated."""
@@ -326,7 +377,7 @@ class AutomationPipeline:
     async def _record_scheduler_run(
         self,
         db: AsyncSession,
-        user_id: int,
+        user_id: Optional[int],
         started_at: datetime,
         finished_at: datetime,
         error: str = "",

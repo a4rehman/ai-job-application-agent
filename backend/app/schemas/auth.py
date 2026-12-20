@@ -17,6 +17,10 @@ class UserRegister(BaseModel):
     email: EmailStr
     password: str
     full_name: Optional[str] = ""
+    invite_code: Optional[str] = ""
+
+class AccountDelete(BaseModel):
+    password: str
 
 class UserLogin(BaseModel):
     email: EmailStr

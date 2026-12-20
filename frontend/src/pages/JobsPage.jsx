@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import {
   Search,
   Filter,
@@ -18,6 +19,9 @@ import {
 } from 'lucide-react';
 
 export function JobsPage({ onPrepareApplication }) {
+  // Jobs are shared by all users, so only admins can add or archive them.
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.is_admin);
   const [jobs, setJobs] = useState([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -143,18 +147,18 @@ export function JobsPage({ onPrepareApplication }) {
             </span>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Discover feeds from RemoteOK, WeWorkRemotely, Remotive, Arbeitnow & direct imports
+            Jobs from Greenhouse, Lever, Ashby, Remotive, WeWorkRemotely and Arbeitnow, scored against your own profile
           </p>
         </div>
 
         <div className="flex items-center gap-2">
-          <button
+          {isAdmin && <button
             onClick={() => setShowAddModal(true)}
             className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-600 text-white font-semibold text-xs rounded-xl shadow-lg shadow-emerald-500/20 transition-all flex items-center gap-1.5"
           >
             <Plus className="w-4 h-4" />
             <span>Add Manual Job</span>
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -335,7 +339,7 @@ export function JobsPage({ onPrepareApplication }) {
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <button
+                    {isAdmin && <button
                       onClick={() =>
                         handleStatusChange(
                           job.id,
@@ -345,7 +349,7 @@ export function JobsPage({ onPrepareApplication }) {
                       className="text-[11px] text-slate-500 hover:text-slate-300 transition-colors"
                     >
                       {job.status === 'ARCHIVED' ? 'Restore' : 'Archive'}
-                    </button>
+                    </button>}
 
                     <button
                       onClick={() => onPrepareApplication(job.id)}

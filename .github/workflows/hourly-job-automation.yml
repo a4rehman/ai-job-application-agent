@@ -48,6 +48,8 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DB_SSL_MODE: ${{ secrets.DB_SSL_MODE || 'require' }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          FERNET_KEY: ${{ secrets.FERNET_KEY }}
         # Idempotent: creates missing tables, then applies pending migrations so
         # columns added after the database was first created are actually added.
         run: python -m app.workers.hourly_runner --migrate-only
@@ -58,6 +60,9 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DB_SSL_MODE: ${{ secrets.DB_SSL_MODE || 'require' }}
           SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          # Production refuses to start without a real Fernet key; it decrypts
+          # per-user stored credentials.
+          FERNET_KEY: ${{ secrets.FERNET_KEY }}
           # AI_PROVIDER defaults to "gemini", so GEMINI_API_KEY is the credential
           # the decision engine actually reads. Without it the cycle still runs
           # but silently falls back to the deterministic offline evaluator.

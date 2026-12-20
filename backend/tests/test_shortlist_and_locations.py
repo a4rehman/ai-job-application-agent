@@ -76,16 +76,17 @@ def test_rows_rank_shortlist_before_needs_review():
                 source_name="S", match_score=score, status=status, currency="USD")
         return j
 
-    def match(i, decision="HIGH_MATCH", concerns=None):
+    def match(i, decision="HIGH_MATCH", concerns=None, score=0):
+        # The score lives on the user's own match, not the shared job row.
         return JobMatch(job_id=i, user_id=1, decision=decision, concerns=concerns or [],
                         hard_requirements_failed=[], matching_skills=["Python"], missing_skills=["Go"],
-                        overall_score=0, skills_score=80, role_score=70, experience_score=60,
+                        overall_score=score, skills_score=80, role_score=70, experience_score=60,
                         seniority_score=50, location_score=100, salary_score=0, reasoning="r")
 
     pairs = [
-        (job(1, 95), match(1, concerns=["Requires US work authorization"])),
-        (job(2, 80), match(2)),
-        (job(3, 90), match(3)),
+        (job(1, 0), match(1, concerns=["Requires US work authorization"], score=95)),
+        (job(2, 0), match(2, score=80)),
+        (job(3, 0), match(3, score=90)),
     ]
     rows = build_rows(pairs, {2: "APPROVED"})
     assert [(r[1], r[3]) for r in rows] == [

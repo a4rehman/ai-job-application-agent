@@ -5,6 +5,9 @@ import os
 # and this runs before any app module loads settings.
 for _key in ("GEMINI_API_KEY", "OPENAI_API_KEY", "HF_TOKEN", "HUGGINGFACE_API_KEY", "HUGGINGFACE_TOKEN"):
     os.environ[_key] = ""
+# Most tests register accounts freely; invite-only sign-up has its own tests.
+os.environ["ALLOW_PUBLIC_SIGNUP"] = "true"
+os.environ.setdefault("ENVIRONMENT", "development")
 import pytest
 import asyncio
 from typing import AsyncGenerator
@@ -103,3 +106,25 @@ async def auth_headers(client: AsyncClient, test_user: User) -> dict:
     )
     token = response.json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limits():
+    from app.core.rate_limit import login_limiter, run_limiter
+    login_limiter.clear()
+    run_limiter.clear()
+    yield
+    login_limiter.clear()
+    run_limiter.clear()
+
+
+@pytest.fixture
+async def admin_headers(client: AsyncClient, test_user: User, db_session: AsyncSession) -> dict:
+    """Signs in as test_user after making them an admin (shared-job writes)."""
+    test_user.is_admin = True
+    await db_session.commit()
+    response = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "testuser@example.com", "password": "Secret123!"},
+    )
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}

@@ -2,7 +2,7 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from app.api.deps import get_db, get_current_user
+from app.api.deps import get_db, get_current_user, get_current_active_admin
 from app.models.user import User
 from app.models.job import JobSourceConfig
 from app.schemas.job import JobSourceResponse, JobSourceToggle
@@ -51,7 +51,7 @@ async def list_all_sources(
 async def toggle_source(
     source_id: int,
     toggle: JobSourceToggle,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_admin),
     db: AsyncSession = Depends(get_db),
 ):
     cfg_res = await db.execute(select(JobSourceConfig).where(JobSourceConfig.id == source_id))

@@ -225,8 +225,9 @@ async def test_confirmed_submission_marks_submitted(db_session, monkeypatch, liv
 
     assert calls == [True]
     assert out["status"] == ApplicationStatus.SUBMITTED
+    # The shared job row is untouched; the user's progress is on the application.
     await db_session.refresh(job)
-    assert job.status == JobStatus.APPLIED
+    assert job.status == JobStatus.PENDING_APPROVAL
     assert app.submitted_at is not None
 
 

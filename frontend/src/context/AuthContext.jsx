@@ -39,8 +39,8 @@ export function AuthProvider({ children }) {
     return me;
   };
 
-  const register = async (email, password, fullName) => {
-    const data = await api.register({ email, password, full_name: fullName });
+  const register = async (email, password, fullName, inviteCode = '') => {
+    const data = await api.register({ email, password, full_name: fullName, invite_code: inviteCode });
     if (data.access_token) {
       localStorage.setItem('token', data.access_token);
       const me = await api.getMe();

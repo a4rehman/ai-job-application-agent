@@ -183,7 +183,6 @@ class EmailApplicationExecutor:
         application.submitted_at = datetime.now(timezone.utc)
         application.email_message_id = outbound.message_id or ""
         application.submission_method = "EMAIL"
-        job.status = JobStatus.APPLIED
 
         event = ApplicationEvent(
             application_id=application.id,
@@ -299,9 +298,23 @@ class ATSBrowserApplicationExecutor:
     async def _resume_path(cls, db: AsyncSession, user_id: int, resume_id: Optional[int]) -> str:
         q = select(Resume).where(Resume.user_id == user_id)
         q = q.where(Resume.id == resume_id) if resume_id else q.where(Resume.is_primary == True)  # noqa: E712
-        res = await db.execute(q.limit(1))
+        from sqlalchemy.orm import undefer
+        res = await db.execute(q.options(undefer(Resume.file_data)).limit(1))
         resume = res.scalars().first()
-        return resume.file_path if resume and resume.file_path else ""
+        if not resume:
+            return ""
+        if resume.file_data:
+            # Stored in the database: write a private temp copy for the
+            # browser's file upload, named like the original.
+            import os
+            import tempfile
+            folder = tempfile.mkdtemp(prefix=f"resume_{user_id}_")
+            safe = "".join(c for c in resume.original_filename if c.isalnum() or c in "._- ") or "resume.pdf"
+            path = os.path.join(folder, safe)
+            with open(path, "wb") as fh:
+                fh.write(resume.file_data)
+            return path
+        return resume.file_path if resume.file_path and not resume.file_path.startswith("db://") else ""
 
     @classmethod
     async def execute(
@@ -405,7 +418,6 @@ class ATSBrowserApplicationExecutor:
             application.submitted_at = now
             application.applied_at = now
             application.submission_method = f"ATS_{platform.upper()}"
-            job.status = JobStatus.APPLIED
             attempt.status = "SUCCESS"
             attempt.external_reference = result.url[:255]
             event_type = "ATS_APPLICATION_SUBMITTED"
@@ -779,10 +791,10 @@ class ApplicationExecutor:
         )
         db.add(event)
 
+        # One user rejecting an application must not hide the shared job
+        # from everyone else, so only the application changes state.
         job_res = await db.execute(select(Job).where(Job.id == application.job_id))
         job = job_res.scalar_one_or_none()
-        if job:
-            job.status = JobStatus.REJECTED
 
         await db.commit()
         await db.refresh(application)
