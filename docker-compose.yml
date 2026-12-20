@@ -48,11 +48,12 @@ services:
       - ENVIRONMENT=production
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-job_automation}
       - REDIS_URL=redis://redis:6379/0
-      - SECRET_KEY=${SECRET_KEY:-default-secret-key-please-change-in-production}
+      - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY (python -c "import secrets;print(secrets.token_urlsafe(48))")}
+      - FERNET_KEY=${FERNET_KEY:?Set FERNET_KEY (python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())")}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com/v1}
       - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
-      - CORS_ORIGINS=["*"]
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000}
     ports:
       - "8000:8000"
     volumes:

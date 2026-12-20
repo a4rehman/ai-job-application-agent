@@ -36,8 +36,21 @@ def _enrich_response(app: Application, job: Job | None) -> dict:
         "job_title": job.title if job else None,
         "job_company": job.company if job else None,
         "job_url": job.job_url if job else None,
-        "job_match_score": job.match_score if job else None,
+        "job_match_score": None,
     }
+    return d
+
+
+async def _enrich(db: AsyncSession, app: Application, job: Job | None) -> dict:
+    """Serialize an application with the applicant's own match score."""
+    d = _enrich_response(app, job)
+    if job is not None:
+        from app.models.job import JobMatch
+        d["job_match_score"] = await db.scalar(
+            select(JobMatch.overall_score).where(
+                JobMatch.job_id == job.id, JobMatch.user_id == app.user_id
+            )
+        )
     return d
 
 
@@ -64,7 +77,7 @@ async def list_applications(
     for app in apps:
         job_q = await db.execute(select(Job).where(Job.id == app.job_id))
         job = job_q.scalar_one_or_none()
-        responses.append(_enrich_response(app, job))
+        responses.append(await _enrich(db, app, job))
     return responses
 
 
@@ -89,7 +102,7 @@ async def get_application_detail(
     )
     answers = answers_q.scalars().all()
 
-    data = _enrich_response(app, job)
+    data = await _enrich(db, app, job)
     data["answers"] = [ApplicationAnswerResponse.model_validate(a) for a in answers]
     data["job_details"] = {
         "title": job.title, "company": job.company, "description": job.description[:2000],
@@ -123,7 +136,7 @@ async def prepare_application(
 
     job_q = await db.execute(select(Job).where(Job.id == app.job_id))
     job = job_q.scalar_one_or_none()
-    return _enrich_response(app, job)
+    return await _enrich(db, app, job)
 
 
 @router.post("/{application_id}/answer", response_model=ApplicationAnswerResponse)
@@ -166,7 +179,7 @@ async def approve_application(
             await db.commit()
             await db.refresh(app)
             job_q = await db.execute(select(Job).where(Job.id == app.job_id))
-            return _enrich_response(app, job_q.scalar_one_or_none())
+            return await _enrich(db, app, job_q.scalar_one_or_none())
         raise HTTPException(status_code=404, detail="Application not found")
 
     try:
@@ -178,7 +191,7 @@ async def approve_application(
         raise HTTPException(status_code=400, detail=str(e))
 
     job_q = await db.execute(select(Job).where(Job.id == app.job_id))
-    return _enrich_response(app, job_q.scalar_one_or_none())
+    return await _enrich(db, app, job_q.scalar_one_or_none())
 
 
 @router.post("/{application_id}/mark-submitted", response_model=ApplicationResponse)
@@ -213,7 +226,7 @@ async def mark_application_submitted(
     )
 
     job_q = await db.execute(select(Job).where(Job.id == app.job_id))
-    return _enrich_response(app, job_q.scalar_one_or_none())
+    return await _enrich(db, app, job_q.scalar_one_or_none())
 
 
 @router.patch("/{application_id}/status", response_model=ApplicationResponse)
@@ -239,7 +252,7 @@ async def update_application_status(
     await db.commit()
     await db.refresh(app)
     job_q = await db.execute(select(Job).where(Job.id == app.job_id))
-    return _enrich_response(app, job_q.scalar_one_or_none())
+    return await _enrich(db, app, job_q.scalar_one_or_none())
 
 
 @router.put("/{application_id}", response_model=ApplicationResponse)
@@ -263,7 +276,7 @@ async def update_application(
     await db.commit()
     await db.refresh(app)
     job_q = await db.execute(select(Job).where(Job.id == app.job_id))
-    return _enrich_response(app, job_q.scalar_one_or_none())
+    return await _enrich(db, app, job_q.scalar_one_or_none())
 
 
 @router.delete("/{application_id}")

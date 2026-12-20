@@ -66,8 +66,29 @@ async def manual_run(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Trigger a full automation cycle immediately."""
-    result = await automation_pipeline.run_cycle(db=db, user_id=current_user.id, dry_run=dry_run)
+    """Run matching and preparation for the signed-in user now.
+
+    Job discovery is shared by everyone and runs on the hourly schedule, so a
+    regular user's run only scores new jobs against their own profile. Admins
+    also trigger discovery. Runs are throttled per user.
+    """
+    from app.core.rate_limit import run_limiter
+    key = f"run:{current_user.id}"
+    window = settings.USER_RUN_COOLDOWN_SECONDS
+    if not current_user.is_admin and run_limiter.is_blocked(key, 1, window):
+        wait = run_limiter.seconds_until_free(key, window)
+        raise HTTPException(
+            status_code=429,
+            detail=f"You can run matching again in {max(1, wait // 60)} minute(s).",
+            headers={"Retry-After": str(wait)},
+        )
+    run_limiter.hit(key, window)
+    result = await automation_pipeline.run_cycle(
+        db=db,
+        user_id=current_user.id,
+        dry_run=dry_run,
+        discover=bool(current_user.is_admin),
+    )
 
     await audit_service.log_event(
         db=db, event_type="MANUAL_RUN_TRIGGERED",
@@ -94,11 +115,10 @@ async def list_runs(
     db: AsyncSession = Depends(get_db),
 ):
     """List recent automation cycle runs with status."""
-    result = await db.execute(
-        select(SchedulerRun)
-        .order_by(desc(SchedulerRun.started_at))
-        .limit(limit)
-    )
+    query = select(SchedulerRun).order_by(desc(SchedulerRun.started_at)).limit(limit)
+    if not current_user.is_admin:
+        query = query.where(SchedulerRun.created_by == current_user.id)
+    result = await db.execute(query)
     return result.scalars().all()
 
 

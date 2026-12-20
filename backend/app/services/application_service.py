@@ -137,7 +137,8 @@ class ApplicationService:
 
         # Update status to PENDING_APPROVAL
         application.status = ApplicationStatus.PENDING_APPROVAL
-        job.status = JobStatus.PENDING_APPROVAL
+        # Job rows are shared by all users; per-user progress lives on the
+        # application, so the job's own status is not changed here.
 
         await db.commit()
         await db.refresh(application)

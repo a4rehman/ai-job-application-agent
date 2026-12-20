@@ -3,8 +3,10 @@ from typing import List, Optional
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, or_, func, desc
-from app.api.deps import get_db, get_current_user
+from sqlalchemy import select, or_, func, desc, and_
+from sqlalchemy.orm import aliased
+from app.models.application import Application, ApplicationStatus
+from app.api.deps import get_db, get_current_user, get_current_active_admin
 from app.models.user import User, UserProfile
 from app.models.job import Job, JobMatch, JobStatus
 from app.models.resume import Skill, Resume
@@ -23,88 +25,35 @@ from app.core.logging_config import logger
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
 
 
-@router.get("", response_model=List[JobResponse])
-async def list_jobs(
-    search: Optional[str] = None,
-    source: Optional[str] = None,
-    min_score: Optional[float] = None,
-    remote_type: Optional[str] = None,
-    status: Optional[str] = None,
-    limit: int = Query(50, ge=1, le=200),
-    offset: int = Query(0, ge=0),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    query = select(Job).order_by(Job.match_score.desc(), Job.discovered_at.desc())
-
-    if search:
-        term = f"%{search}%"
-        query = query.where(or_(Job.title.ilike(term), Job.company.ilike(term)))
-    if source:
-        query = query.where(Job.source_name == source)
-    if min_score is not None:
-        query = query.where(Job.match_score >= min_score)
-    if remote_type:
-        query = query.where(Job.remote_type == remote_type.upper())
-    if status:
-        query = query.where(Job.status == status)
-
-    query = query.offset(offset).limit(limit)
-    result = await db.execute(query)
-    jobs = result.scalars().all()
-
-    responses = []
-    for job in jobs:
-        match_q = await db.execute(
-            select(JobMatch).where(JobMatch.job_id == job.id, JobMatch.user_id == current_user.id)
-        )
-        match = match_q.scalar_one_or_none()
-        resp = JobResponse(
-            id=job.id,
-            title=job.title,
-            company=job.company,
-            location=job.location,
-            remote_type=job.remote_type,
-            employment_type=job.employment_type,
-            salary_min=job.salary_min,
-            salary_max=job.salary_max,
-            currency=job.currency,
-            description=job.description,
-            job_url=job.job_url,
-            external_job_id=job.external_job_id,
-            source_name=job.source_name,
-            source_id=job.source_id,
-            requirements=job.requirements or [],
-            preferred_skills=job.preferred_skills or [],
-            skills=job.skills or [],
-            experience_years_required=job.experience_years_required,
-            posted_date=job.posted_date,
-            detected_date=job.discovered_at,
-            match_score=job.match_score,
-            status=job.status,
-            created_at=job.created_at,
-            match_details=JobMatchResponse.model_validate(match) if match else None,
-        )
-        responses.append(resp)
-    return responses
+_APPLIED_APP_STATES = {
+    ApplicationStatus.SUBMITTED, ApplicationStatus.VERIFIED, ApplicationStatus.EMAIL_SENT,
+    ApplicationStatus.APPLIED, ApplicationStatus.INTERVIEW, ApplicationStatus.OFFER,
+}
+_DECISION_TO_STATUS = {
+    "HIGH_MATCH": JobStatus.HIGH_MATCH,
+    "HUMAN_REVIEW": JobStatus.ANALYZED,
+    "LOW_MATCH": JobStatus.LOW_MATCH,
+    "FAILED": JobStatus.FAILED,
+}
 
 
-@router.get("/{job_id}", response_model=JobResponse)
-async def get_job_detail(
-    job_id: int,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    result = await db.execute(select(Job).where(Job.id == job_id))
-    job = result.scalar_one_or_none()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+def user_job_status(job: Job, match: Optional[JobMatch], application: Optional[Application]) -> str:
+    """The job's status as this user sees it: from their own application and
+    match, never from another user's activity on the shared job row."""
+    if job.status == JobStatus.REJECTED:
+        return JobStatus.REJECTED
+    if application is not None:
+        if application.status in _APPLIED_APP_STATES:
+            return JobStatus.APPLIED
+        if application.status == ApplicationStatus.REJECTED:
+            return JobStatus.REJECTED
+        return JobStatus.PENDING_APPROVAL
+    if match is not None:
+        return _DECISION_TO_STATUS.get(match.decision, JobStatus.ANALYZED)
+    return JobStatus.NEW
 
-    match_q = await db.execute(
-        select(JobMatch).where(JobMatch.job_id == job.id, JobMatch.user_id == current_user.id)
-    )
-    match = match_q.scalar_one_or_none()
 
+def _job_response(job: Job, match: Optional[JobMatch], application: Optional[Application]) -> JobResponse:
     return JobResponse(
         id=job.id,
         title=job.title,
@@ -126,18 +75,105 @@ async def get_job_detail(
         experience_years_required=job.experience_years_required,
         posted_date=job.posted_date,
         detected_date=job.discovered_at,
-        match_score=job.match_score,
-        status=job.status,
+        match_score=match.overall_score if match else 0.0,
+        status=user_job_status(job, match, application),
         created_at=job.created_at,
         match_details=JobMatchResponse.model_validate(match) if match else None,
     )
+
+
+@router.get("", response_model=List[JobResponse])
+async def list_jobs(
+    search: Optional[str] = None,
+    source: Optional[str] = None,
+    min_score: Optional[float] = None,
+    remote_type: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    uid = current_user.id
+    my_match = aliased(JobMatch)
+    my_app_jobs = select(Application.job_id).where(Application.user_id == uid)
+    query = (
+        select(Job)
+        .outerjoin(my_match, and_(my_match.job_id == Job.id, my_match.user_id == uid))
+        .order_by(func.coalesce(my_match.overall_score, -1.0).desc(), Job.discovered_at.desc())
+    )
+
+    if search:
+        term = f"%{search}%"
+        query = query.where(or_(Job.title.ilike(term), Job.company.ilike(term)))
+    if source:
+        query = query.where(Job.source_name == source)
+    if min_score is not None:
+        query = query.where(my_match.overall_score >= min_score)
+    if remote_type:
+        query = query.where(Job.remote_type == remote_type.upper())
+    if status:
+        st = status.upper()
+        if st == JobStatus.NEW:
+            query = query.where(my_match.id.is_(None), Job.id.notin_(my_app_jobs))
+        elif st in (JobStatus.APPLIED, JobStatus.PENDING_APPROVAL):
+            query = query.where(Job.id.in_(my_app_jobs))
+        elif st == JobStatus.REJECTED:
+            query = query.where(Job.status == JobStatus.REJECTED)
+        else:
+            decisions = [d for d, js in _DECISION_TO_STATUS.items() if js == st]
+            query = query.where(my_match.decision.in_(decisions or [st]))
+
+    query = query.offset(offset).limit(limit)
+    jobs = (await db.execute(query)).scalars().all()
+    job_ids = [j.id for j in jobs]
+    matches, apps = {}, {}
+    if job_ids:
+        for m in (await db.execute(
+            select(JobMatch).where(JobMatch.user_id == uid, JobMatch.job_id.in_(job_ids))
+        )).scalars().all():
+            matches[m.job_id] = m
+        for a in (await db.execute(
+            select(Application).where(Application.user_id == uid, Application.job_id.in_(job_ids))
+            .order_by(Application.created_at)
+        )).scalars().all():
+            apps[a.job_id] = a  # latest wins
+
+    responses = [_job_response(j, matches.get(j.id), apps.get(j.id)) for j in jobs]
+    if status:
+        responses = [r for r in responses if r.status == status.upper()] if status.upper() in (
+            JobStatus.APPLIED, JobStatus.PENDING_APPROVAL) else responses
+    return responses
+
+
+@router.get("/{job_id}", response_model=JobResponse)
+async def get_job_detail(
+    job_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Job).where(Job.id == job_id))
+    job = result.scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    match_q = await db.execute(
+        select(JobMatch).where(JobMatch.job_id == job.id, JobMatch.user_id == current_user.id)
+    )
+    match = match_q.scalar_one_or_none()
+    app_q = await db.execute(
+        select(Application).where(Application.job_id == job.id, Application.user_id == current_user.id)
+        .order_by(Application.created_at.desc())
+    )
+    application = app_q.scalars().first()
+    return _job_response(job, match, application)
 
 
 @router.post("", response_model=JobResponse)
 @router.post("/manual", response_model=JobResponse, status_code=201)
 async def create_job_manually(
     job_in: JobCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """Manually import a single job posting."""
@@ -212,7 +248,7 @@ async def create_job_manually(
         skills=job.skills or [],
         experience_years_required=job.experience_years_required,
         posted_date=job.posted_date, detected_date=job.discovered_at,
-        match_score=job.match_score, status=job.status,
+        match_score=0.0, status=job.status,
         created_at=job.created_at,
     )
 
@@ -257,14 +293,12 @@ async def analyze_single_job(
         resume_summary=resume.parsed_summary if resume else profile.bio,
     )
 
-    score = match_result["overall_score"]
-    job.match_score = score
-    if score >= 90:
-        job.status = JobStatus.HIGH_MATCH
-    elif score >= 75:
-        job.status = JobStatus.ANALYZED
-    else:
-        job.status = JobStatus.LOW_MATCH
+    # The score belongs to this user only; the shared job row is left alone.
+    from app.workers.job_analyzer_worker import categorize
+    match_result = dict(match_result)
+    match_result["decision"] = categorize(
+        match_result.get("decision", "HUMAN_REVIEW"), match_result["overall_score"]
+    )
 
     # Upsert JobMatch
     existing_q = await db.execute(
@@ -293,7 +327,7 @@ async def analyze_single_job(
 @router.post("/import-csv", response_model=CSVImportResponse)
 async def import_csv_jobs(
     file: UploadFile = File(...),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_admin),
     db: AsyncSession = Depends(get_db),
 ):
     content = (await file.read()).decode("utf-8", errors="ignore")
@@ -358,7 +392,7 @@ async def import_csv_jobs(
 async def update_job_status(
     job_id: int,
     data: dict,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_admin),
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(select(Job).where(Job.id == job_id))
@@ -377,7 +411,7 @@ async def update_job_status(
 @router.delete("/{job_id}")
 async def delete_job(
     job_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_admin),
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(select(Job).where(Job.id == job_id))

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import math
@@ -242,7 +243,9 @@ class GeminiProvider:
         if not words:
             return vec
         for w in words:
-            idx = hash(w) % dim
+            # hash() is salted per process, which made scores differ between
+            # the API and the worker; a fixed digest keeps them identical.
+            idx = int.from_bytes(hashlib.blake2b(w.encode("utf-8"), digest_size=4).digest(), "big") % dim
             vec[idx] += 1.0
         norm = math.sqrt(sum(v * v for v in vec))
         if norm > 0:

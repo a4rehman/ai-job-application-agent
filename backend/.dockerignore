@@ -1,0 +1,11 @@
+.env
+.env.*
+*.db
+*.sqlite
+uploads/
+browser_profiles/
+logs/
+__pycache__/
+.pytest_cache/
+exports/
+tests/

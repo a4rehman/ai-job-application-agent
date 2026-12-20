@@ -23,8 +23,9 @@ async def lifespan(app: FastAPI):
     """Application startup and shutdown lifecycle."""
     logger.info(f"🚀 Starting {settings.PROJECT_NAME} v{settings.VERSION}")
 
-    # Initialize database tables
-    await init_db()
+    # Initialize database tables and apply pending column/index migrations
+    from app.core.database import init_db_with_migrations
+    await init_db_with_migrations()
     logger.info("✅ Database initialized")
 
     # Seed automated job source configs (enable/disable gating)
@@ -104,5 +105,7 @@ async def ready():
         "status": "ready",
         "database": "connected",
         "ai_provider": settings.AI_PROVIDER,
-        "ai_configured": settings.OPENAI_API_KEY != "",
+        "ai_configured": bool(
+            settings.GEMINI_API_KEY if settings.AI_PROVIDER == "gemini" else settings.OPENAI_API_KEY
+        ),
     }

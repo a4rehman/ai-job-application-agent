@@ -67,7 +67,7 @@ class Application(Base):
     
     # Idempotency & Lock
     idempotency_key: Mapped[str] = mapped_column(String(128), index=True, default="")
-    submission_lock_until: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    submission_lock_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     
     # AI Tailored Application Package
     cover_letter_text: Mapped[str] = mapped_column(Text, default="")
@@ -86,14 +86,14 @@ class Application(Base):
     automation_allowed: Mapped[bool] = mapped_column(Boolean, default=False)
     requires_user_approval: Mapped[bool] = mapped_column(Boolean, default=True)
     is_user_approved: Mapped[bool] = mapped_column(Boolean, default=False)
-    approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
-    applied_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
-    submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    applied_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     
     # Retry tracking
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
     max_retries: Mapped[int] = mapped_column(Integer, default=3)
-    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     failure_reason: Mapped[str] = mapped_column(Text, default="")
     
     # Verification & Artifacts
@@ -101,12 +101,12 @@ class Application(Base):
     portal_submission_type: Mapped[str] = mapped_column(String(50), default="MANUAL_APPROVED")
     
     # Followup & notes
-    interview_date: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    interview_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     notes: Mapped[str] = mapped_column(Text, default="")
     salary_offered: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
     user: Mapped["User"] = relationship("User", back_populates="applications")
     job: Mapped["Job"] = relationship("Job", back_populates="applications")
@@ -127,7 +127,7 @@ class ApplicationPackage(Base):
     email_body_text: Mapped[str] = mapped_column(Text, default="")
     email_subject: Mapped[str] = mapped_column(String(500), default="")
     recipient_email: Mapped[str] = mapped_column(String(255), default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     application: Mapped["Application"] = relationship("Application", back_populates="packages")
 
@@ -140,7 +140,7 @@ class ApplicationReview(Base):
     review_decision: Mapped[str] = mapped_column(String(50), nullable=False)  # APPROVED, REJECTED, EDITED
     feedback_notes: Mapped[str] = mapped_column(Text, default="")
     edited_cover_letter: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    reviewed_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    reviewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     application: Mapped["Application"] = relationship("Application", back_populates="reviews")
 
@@ -154,7 +154,7 @@ class ApplicationEvent(Base):
     new_state: Mapped[str] = mapped_column(String(50), default="")
     actor: Mapped[str] = mapped_column(String(100), default="SYSTEM")  # SYSTEM, USER, GEMINI_DECISION_ENGINE, EXECUTOR
     details: Mapped[dict] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
     application: Mapped["Application"] = relationship("Application", back_populates="events")
 
@@ -169,8 +169,8 @@ class ExecutionAttempt(Base):
     status: Mapped[str] = mapped_column(String(50), default="IN_PROGRESS")  # IN_PROGRESS, SUCCESS, FAILED, RETRYING
     external_reference: Mapped[str] = mapped_column(String(255), default="")
     error_message: Mapped[str] = mapped_column(Text, default="")
-    started_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
-    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     application: Mapped["Application"] = relationship("Application", back_populates="attempts")
 
@@ -183,6 +183,6 @@ class ApplicationAnswer(Base):
     generated_answer: Mapped[str] = mapped_column(Text, nullable=False)
     user_edited_answer: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     category: Mapped[str] = mapped_column(String(50), default="MOTIVATION")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     application: Mapped["Application"] = relationship("Application", back_populates="answers")

@@ -56,7 +56,7 @@ def review_status(match: Optional[JobMatch], job: Job) -> str:
         return "Needs review"
     if (match.hard_requirements_failed or []) or (match.concerns or []):
         return "Needs review"
-    if match.decision == "HIGH_MATCH" or job.status == JobStatus.HIGH_MATCH:
+    if match.decision == "HIGH_MATCH":
         return "Shortlist"
     return "Needs review"
 
@@ -64,7 +64,7 @@ def review_status(match: Optional[JobMatch], job: Job) -> str:
 def build_rows(pairs, app_status: dict) -> List[List[str]]:
     rows = []
     for job, match in pairs:
-        score = job.match_score or (match.overall_score if match else 0.0) or 0.0
+        score = (match.overall_score if match else 0.0) or 0.0
         breakdown = ""
         if match:
             breakdown = (f"skills {match.skills_score:.0f}, role {match.role_score:.0f}, "
@@ -100,9 +100,10 @@ async def export(out_path: Optional[str], min_score: float, user_id: Optional[in
             raise SystemExit("No active user found.")
         res = await db.execute(
             select(Job, JobMatch)
-            .outerjoin(JobMatch, (JobMatch.job_id == Job.id) & (JobMatch.user_id == user.id))
-            .where(Job.status.notin_([JobStatus.NEW, JobStatus.LOW_MATCH, JobStatus.REJECTED]))
-            .where(Job.match_score >= min_score)
+            .join(JobMatch, (JobMatch.job_id == Job.id) & (JobMatch.user_id == user.id))
+            .where(Job.status != JobStatus.REJECTED)
+            .where(JobMatch.decision.in_(["HIGH_MATCH", "HUMAN_REVIEW"]))
+            .where(JobMatch.overall_score >= min_score)
         )
         pairs = res.all()
         apps = await db.execute(select(Application.job_id, Application.status).where(Application.user_id == user.id))

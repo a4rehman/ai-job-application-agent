@@ -138,15 +138,20 @@ async def _verify_auth(password_input: str) -> bool:
         except Exception:
             pass
 
-    # Fallback to database user lookup
+    # Database account lookup. This dashboard shows operator-level data, so in
+    # production only admin accounts may open it; public users use the web app.
+    is_prod = os.getenv("ENVIRONMENT", "development").lower() == "production"
     async with AsyncSessionLocal() as db:
-        res = await db.execute(select(User).where(User.is_active == True))
+        q = select(User).where(User.is_active == True)
+        if is_prod:
+            q = q.where(User.is_admin == True)
+        res = await db.execute(q)
         users = res.scalars().all()
         for u in users:
             if verify_password(password_input, u.hashed_password):
                 return True
-        # If no users exist, seed/accept fallback dev password if configured
-        if not users and password_input in ("Secret123!", "admin123", "gemini2026"):
+        # Local development only: with no accounts yet, accept the dev password.
+        if not is_prod and not users and password_input in ("Secret123!", "admin123", "gemini2026"):
             return True
     return False
 
