@@ -236,3 +236,12 @@ def test_production_refuses_default_secrets(monkeypatch):
     with pytest.raises(Exception) as exc:
         Settings(_env_file=None, ENVIRONMENT="production")
     assert "SECRET_KEY" in str(exc.value) and "FERNET_KEY" in str(exc.value)
+
+
+def test_cors_origins_from_env_string(monkeypatch):
+    from app.core.config import Settings
+
+    monkeypatch.setenv("CORS_ORIGINS", "https://a.example, https://b.example")
+    assert Settings().CORS_ORIGINS == ["https://a.example", "https://b.example"]
+    monkeypatch.setenv("CORS_ORIGINS", '["https://c.example"]')
+    assert Settings().CORS_ORIGINS == ["https://c.example"]

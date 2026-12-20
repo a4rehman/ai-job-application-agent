@@ -1,8 +1,8 @@
 import os
 import secrets
-from typing import List, Union
+from typing import Annotated, List, Union
 from pydantic import AnyHttpUrl, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from cryptography.fernet import Fernet
 
 class Settings(BaseSettings):
@@ -135,7 +135,9 @@ class Settings(BaseSettings):
     SCHEDULER_LOCK_TIMEOUT_SECONDS: int = 3600
     
     # CORS
-    CORS_ORIGINS: List[str] = [
+    # NoDecode: let the validator below parse the raw env string, so a plain
+    # comma-separated value works instead of failing JSON decoding.
+    CORS_ORIGINS: Annotated[List[str], NoDecode] = [
         "http://localhost:5173",
         "http://localhost:3000",
         "http://127.0.0.1:5173",
@@ -162,7 +164,10 @@ class Settings(BaseSettings):
     @field_validator("CORS_ORIGINS", mode="before")
     def parse_cors_origins(cls, v):
         # Accept a comma-separated string as well as a JSON list.
-        if isinstance(v, str) and not v.strip().startswith("["):
+        if isinstance(v, str):
+            if v.strip().startswith("["):
+                import json
+                return json.loads(v)
             return [o.strip() for o in v.split(",") if o.strip()]
         return v
 
