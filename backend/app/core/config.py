@@ -224,7 +224,11 @@ def _is_production(info) -> bool:
 
 settings = Settings()
 
-# Ensure directories exist
-os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-os.makedirs(settings.BROWSER_DATA_DIR, exist_ok=True)
-os.makedirs(settings.SCREENSHOTS_DIR, exist_ok=True)
+# Ensure directories exist. Serverless hosts (e.g. Vercel) have a read-only
+# code directory; resumes live in the database, so a missing local dir must
+# not stop the API from starting.
+for _dir in (settings.UPLOAD_DIR, settings.BROWSER_DATA_DIR, settings.SCREENSHOTS_DIR):
+    try:
+        os.makedirs(_dir, exist_ok=True)
+    except OSError:
+        pass
