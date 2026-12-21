@@ -16,6 +16,7 @@ from app.api.v1.automation import router as automation_router
 from app.api.v1.notifications import router as notifications_router
 from app.api.v1.analytics import router as analytics_router
 from app.api.v1.audit import router as audit_router
+from app.api.v1.onboarding import router as onboarding_router
 
 
 @asynccontextmanager
@@ -74,6 +75,7 @@ app.include_router(automation_router, prefix=prefix)
 app.include_router(notifications_router, prefix=prefix)
 app.include_router(analytics_router, prefix=prefix)
 app.include_router(audit_router, prefix=prefix)
+app.include_router(onboarding_router, prefix=prefix)
 
 
 @app.get("/")

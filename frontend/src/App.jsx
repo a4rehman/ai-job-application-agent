@@ -9,11 +9,13 @@ import { AutomationPage } from './pages/AutomationPage';
 import { ProfilePage } from './pages/ProfilePage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { LoginPage } from './pages/LoginPage';
+import { useOnboarding, OnboardingChecklist, NextStepBar } from './components/OnboardingGuide';
 
 function MainApp() {
   const { user, loading } = useAuth();
   const [currentTab, setCurrentTab] = useState('dashboard');
   const [activeJobIdForPreparation, setActiveJobIdForPreparation] = useState(null);
+  const onboarding = useOnboarding(user?.id, currentTab);
 
   if (loading) {
     return (
@@ -42,6 +44,11 @@ function MainApp() {
         currentTab={currentTab}
         onSelectTab={setCurrentTab}
         pendingApprovalsCount={0}
+        onboarding={onboarding.status}
+        onOpenGuide={() => {
+          onboarding.setHidden(false);
+          setCurrentTab('dashboard');
+        }}
       />
 
       {/* Main Content Area */}
@@ -49,6 +56,23 @@ function MainApp() {
         <Header onRefreshNeeded={() => {}} />
 
         <main className="flex-1 overflow-y-auto">
+          {!onboarding.hidden && currentTab === 'dashboard' && (
+            <div className="px-8 pt-8 max-w-7xl mx-auto">
+              <OnboardingChecklist
+                status={onboarding.status}
+                onGo={setCurrentTab}
+                onHide={() => onboarding.setHidden(true)}
+              />
+            </div>
+          )}
+          {!onboarding.hidden && currentTab !== 'dashboard' && (
+            <NextStepBar
+              status={onboarding.status}
+              currentTab={currentTab}
+              onGo={setCurrentTab}
+              onHide={() => onboarding.setHidden(true)}
+            />
+          )}
           {currentTab === 'dashboard' && (
             <DashboardPage
               onNavigateToTab={setCurrentTab}
