@@ -41,6 +41,13 @@ async function request(endpoint, options = {}) {
     throw new Error(errorDetail);
   }
 
+  // Anything that changes data can move the user forward in the
+  // getting-started guide, so let it re-check.
+  const method = (options.method || 'GET').toUpperCase();
+  if (method !== 'GET' && !endpoint.startsWith('/auth/')) {
+    window.dispatchEvent(new Event('onboarding:refresh'));
+  }
+
   // Handle empty responses (like 204)
   const text = await response.text();
   return text ? JSON.parse(text) : null;
@@ -118,4 +125,7 @@ export const api = {
   getNotifications: (params = {}) => request('/notifications'),
   markNotificationsRead: () => request('/notifications/read-all', { method: 'POST' }),
   getAuditLogs: (params = {}) => request('/audit'),
+
+  // Getting-started guide
+  getOnboardingStatus: () => request('/onboarding/status'),
 };

@@ -16,6 +16,10 @@ import {
   DollarSign,
 } from 'lucide-react';
 
+// Keeps what the user is typing (including a trailing comma) while editing.
+const splitList = (text) => text.split(',').map((s) => s.trimStart());
+const cleanList = (list) => (list || []).map((s) => s.trim()).filter(Boolean);
+
 export function ProfilePage() {
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -55,7 +59,11 @@ export function ProfilePage() {
     e.preventDefault();
     setSaving(true);
     try {
-      const updated = await api.updateProfile(profile);
+      const updated = await api.updateProfile({
+        ...profile,
+        target_roles: cleanList(profile?.target_roles),
+        preferred_locations: cleanList(profile?.preferred_locations),
+      });
       setProfile(updated);
       setStatusMsg('Profile successfully updated.');
       setTimeout(() => setStatusMsg(''), 4000);
@@ -323,6 +331,28 @@ export function ProfilePage() {
               <option value="ONSITE">Onsite</option>
               <option value="ANY">Any / Open</option>
             </select>
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1">Target Roles (comma separated)</label>
+            <input
+              type="text"
+              placeholder="e.g. Data Analyst, Python Developer"
+              value={(profile?.target_roles || []).join(', ')}
+              onChange={(e) => setProfile({ ...profile, target_roles: splitList(e.target.value) })}
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-slate-200 focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1">Preferred Locations (comma separated)</label>
+            <input
+              type="text"
+              placeholder="e.g. Lahore, Karachi, Remote"
+              value={(profile?.preferred_locations || []).join(', ')}
+              onChange={(e) => setProfile({ ...profile, preferred_locations: splitList(e.target.value) })}
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-slate-200 focus:outline-none focus:border-emerald-500"
+            />
           </div>
 
           <div>

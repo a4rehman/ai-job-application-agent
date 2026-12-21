@@ -8,9 +8,10 @@ import {
   BarChart3,
   ShieldCheck,
   Zap,
+  Rocket,
 } from 'lucide-react';
 
-export function Sidebar({ currentTab, onSelectTab, pendingApprovalsCount = 0 }) {
+export function Sidebar({ currentTab, onSelectTab, pendingApprovalsCount = 0, onboarding = null, onOpenGuide }) {
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'jobs', label: 'Jobs Discovery', icon: Briefcase },
@@ -69,6 +70,23 @@ export function Sidebar({ currentTab, onSelectTab, pendingApprovalsCount = 0 }) 
             );
           })}
         </nav>
+
+        {onboarding && (
+          <div className="px-4">
+            <button
+              onClick={onOpenGuide}
+              className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-sm font-medium text-slate-300 bg-slate-900/80 border border-slate-800 hover:border-emerald-500/40 hover:text-white transition-all"
+            >
+              <div className="flex items-center gap-3">
+                <Rocket className="w-4 h-4 text-emerald-400" />
+                <span>Getting started</span>
+              </div>
+              <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-semibold border border-emerald-500/30">
+                {onboarding.completed}/{onboarding.total}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Compliance / Policy Notice */}
