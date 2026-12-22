@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc, func
@@ -99,9 +99,15 @@ async def manual_run(
     # run_cycle() nests its counters under "metrics"; reading them from the
     # top level reported 0 for a cycle that had actually done the work.
     metrics = result.get("metrics") or result
+    status = result.get("status", RunStatus.FAILED)
+    not_run = {
+        "duplicate_run": "Another run is already in progress. Nothing was done; try again when it finishes.",
+        "profile_incomplete": "Nothing was done: add your full name to your profile first.",
+        "no_user": "Nothing was done: this account is not active.",
+    }.get(result.get("reason", ""))
     return ManualRunResponse(
-        status=result.get("status", RunStatus.FAILED),
-        message=result.get("error") or f"Discovered {metrics.get('jobs_discovered', 0)} new jobs, analyzed {metrics.get('jobs_analyzed', 0)} jobs, prepared {metrics.get('applications_prepared', 0)} applications.",
+        status=status,
+        message=result.get("error") or not_run or f"Discovered {metrics.get('jobs_discovered', 0)} new jobs, analyzed {metrics.get('jobs_analyzed', 0)} jobs, prepared {metrics.get('applications_prepared', 0)} applications.",
         jobs_discovered=metrics.get("jobs_discovered", 0),
         jobs_analyzed=metrics.get("jobs_analyzed", 0),
         applications_prepared=metrics.get("applications_prepared", 0),
@@ -137,11 +143,12 @@ async def automation_health(
 
     lock = await db.execute(
         select(SchedulerRun).where(
-            SchedulerRun.run_id == "automation_cycle_lock",
             SchedulerRun.status == RunStatus.RUNNING,
-        )
+            SchedulerRun.started_at
+            >= datetime.now(timezone.utc) - timedelta(seconds=settings.SCHEDULER_LOCK_TIMEOUT_SECONDS),
+        ).limit(1)
     )
-    lock_run = lock.scalar_one_or_none()
+    lock_run = lock.scalars().first()
 
     result = await db.execute(
         select(AutomationSettings).where(AutomationSettings.user_id == current_user.id)
@@ -152,7 +159,7 @@ async def automation_health(
     submitted_today = await db.execute(
         select(func.count(Application.id)).where(
             Application.user_id == current_user.id,
-            Application.status.in_([ApplicationStatus.SUBMITTED, ApplicationStatus.APPLIED]),
+            Application.status.in_(ApplicationStatus.sent_states()),
             Application.created_at >= today_start,
         )
     )

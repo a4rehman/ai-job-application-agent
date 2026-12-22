@@ -1,10 +1,12 @@
 import asyncio
 import hashlib
+import os
 import uuid
 from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm import undefer
 from app.models.application import (
     Application,
     ApplicationStatus,
@@ -22,6 +24,30 @@ from app.services.audit_service import audit_service
 from app.ai.decision_engine import gemini_provider, ApplicationEmailContent
 from app.core.config import settings
 from app.core.logging_config import logger
+
+
+def _aware(value: datetime) -> datetime:
+    """SQLite returns naive datetimes; stored times are always UTC."""
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+async def load_resume_file(
+    db: AsyncSession, user_id: int, resume_id: Optional[int]
+) -> Optional[Tuple[str, bytes]]:
+    """The resume to send as (filename, bytes), or None when there is no file."""
+    q = select(Resume).where(Resume.user_id == user_id)
+    q = q.where(Resume.id == resume_id) if resume_id else q.where(Resume.is_primary == True)  # noqa: E712
+    resume = (await db.execute(q.options(undefer(Resume.file_data)).limit(1))).scalars().first()
+    if not resume:
+        return None
+    name = "".join(c for c in resume.original_filename if c.isalnum() or c in "._- ") or "resume.pdf"
+    if resume.file_data:
+        return name, resume.file_data
+    # Uploaded by an older version, which kept resumes on disk.
+    if resume.file_path and os.path.isfile(resume.file_path):
+        with open(resume.file_path, "rb") as fh:
+            return name, fh.read()
+    return None
 
 
 class EmailApplicationExecutor:
@@ -162,6 +188,15 @@ class EmailApplicationExecutor:
                 "recipient": recipient_email,
             }
 
+        # The email says a resume is attached, so it is never sent without one.
+        attachment = await load_resume_file(db, user.id, application.resume_id)
+        if attachment is None:
+            return await cls._not_sent(
+                db, user, job, application, attempt, attempt_number, recipient_email,
+                "Email not sent: no resume file was found to attach. Upload your resume, "
+                f"then apply by writing to {recipient_email}.",
+            )
+
         # 3. Dispatch and track outbound email
         outbound = await notification_service.send_and_track_email(
             db=db,
@@ -174,7 +209,18 @@ class EmailApplicationExecutor:
             body_text=body_text,
             body_html=body_html,
             idempotency_key=idempotency_key,
+            attachment=attachment,
+            reply_to=user.email,
         )
+
+        # Only SENT means the mail server accepted it. FAILED, and
+        # SIMULATED_SENT (no SMTP configured), reached nobody.
+        if outbound.status != "SENT":
+            return await cls._not_sent(
+                db, user, job, application, attempt, attempt_number, recipient_email,
+                f"Email to {recipient_email} was not sent: "
+                f"{outbound.error_message or 'unknown error'}",
+            )
 
         # 4. Record transition
         prev_state = application.status
@@ -213,6 +259,51 @@ class EmailApplicationExecutor:
             "message": f"Application email successfully dispatched to {recipient_email}.",
             "application_id": application.id,
             "message_id": outbound.message_id,
+        }
+
+
+    @staticmethod
+    async def _not_sent(
+        db: AsyncSession,
+        user: User,
+        job: Job,
+        application: Application,
+        attempt: ExecutionAttempt,
+        attempt_number: int,
+        recipient_email: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """Record an email that did not go out and hand it to the user.
+
+        It is not retried automatically: after a connection error the server may
+        still have accepted the message, and a second copy looks careless.
+        """
+        prev_state = application.status
+        application.status = ApplicationStatus.NEEDS_ACTION
+        application.failure_reason = reason[:2000]
+        application.retry_count = attempt_number
+        attempt.status = "FAILED"
+        attempt.error_message = reason[:1000]
+        attempt.completed_at = datetime.now(timezone.utc)
+        db.add(ApplicationEvent(
+            application_id=application.id,
+            event_type="EMAIL_APPLICATION_NOT_SENT",
+            previous_state=prev_state,
+            new_state=ApplicationStatus.NEEDS_ACTION,
+            actor="EMAIL_APPLICATION_EXECUTOR",
+            details={"recipient": recipient_email, "reason": reason},
+        ))
+        await db.commit()
+        await notification_service.notify_application_failed(
+            db=db, user_id=user.id, company=job.company, role=job.title,
+            app_id=application.id, error=reason,
+        )
+        return {
+            "success": False,
+            "status": ApplicationStatus.NEEDS_ACTION,
+            "message": reason,
+            "application_id": application.id,
+            "recipient": recipient_email,
         }
 
 
@@ -296,25 +387,17 @@ class ATSBrowserApplicationExecutor:
 
     @classmethod
     async def _resume_path(cls, db: AsyncSession, user_id: int, resume_id: Optional[int]) -> str:
-        q = select(Resume).where(Resume.user_id == user_id)
-        q = q.where(Resume.id == resume_id) if resume_id else q.where(Resume.is_primary == True)  # noqa: E712
-        from sqlalchemy.orm import undefer
-        res = await db.execute(q.options(undefer(Resume.file_data)).limit(1))
-        resume = res.scalars().first()
-        if not resume:
+        resume = await load_resume_file(db, user_id, resume_id)
+        if resume is None:
             return ""
-        if resume.file_data:
-            # Stored in the database: write a private temp copy for the
-            # browser's file upload, named like the original.
-            import os
-            import tempfile
-            folder = tempfile.mkdtemp(prefix=f"resume_{user_id}_")
-            safe = "".join(c for c in resume.original_filename if c.isalnum() or c in "._- ") or "resume.pdf"
-            path = os.path.join(folder, safe)
-            with open(path, "wb") as fh:
-                fh.write(resume.file_data)
-            return path
-        return resume.file_path if resume.file_path and not resume.file_path.startswith("db://") else ""
+        # Write a private temp copy for the browser's file upload, named like
+        # the original.
+        import tempfile
+        name, content = resume
+        path = os.path.join(tempfile.mkdtemp(prefix=f"resume_{user_id}_"), name)
+        with open(path, "wb") as fh:
+            fh.write(content)
+        return path
 
     @classmethod
     async def execute(
@@ -550,11 +633,10 @@ class ApplicationExecutor:
         now = datetime.now(timezone.utc)
         lock_expiry = now + timedelta(seconds=lock_timeout)
 
-        if app.submission_lock_until and app.submission_lock_until > now:
-            remaining = (app.submission_lock_until - now).total_seconds()
-            if remaining > 0:
-                logger.warning(f"Submission lock active for app {app.id}, {remaining:.0f}s remaining")
-                return False
+        if app.submission_lock_until and _aware(app.submission_lock_until) > now:
+            remaining = (_aware(app.submission_lock_until) - now).total_seconds()
+            logger.warning(f"Submission lock active for app {app.id}, {remaining:.0f}s remaining")
+            return False
 
         app.submission_lock_until = lock_expiry
         await db.flush()
@@ -702,6 +784,10 @@ class ApplicationExecutor:
         if not application:
             raise ValueError(f"Application #{application_id} not found")
 
+        if application.status in cls.TERMINAL_STATES:
+            # Already sent or closed: approving again must not reopen it.
+            return application
+
         prev_state = application.status
         application.is_user_approved = True
         application.approved_at = datetime.now(timezone.utc)
@@ -766,6 +852,12 @@ class ApplicationExecutor:
         application = app_res.scalar_one_or_none()
         if not application:
             raise ValueError(f"Application #{application_id} not found")
+
+        if application.status in ApplicationStatus.sent_states():
+            raise ValueError(
+                f"Application #{application_id} was already sent ({application.status}) "
+                "and can no longer be rejected"
+            )
 
         prev_state = application.status
         application.is_user_approved = False

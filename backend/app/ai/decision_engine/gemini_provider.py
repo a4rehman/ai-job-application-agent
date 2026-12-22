@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import re
@@ -81,7 +82,8 @@ class GeminiProvider:
         if self.is_configured:
             try:
                 # Use modern Google GenAI SDK with structured output schema
-                response = self._genai_client.models.generate_content(
+                response = await asyncio.to_thread(
+                    self._genai_client.models.generate_content,
                     model=self._model_name,
                     contents=[DECISION_ENGINE_SYSTEM_PROMPT, user_prompt],
                     config={
@@ -122,7 +124,8 @@ class GeminiProvider:
 
         if self.is_configured:
             try:
-                response = self._genai_client.models.generate_content(
+                response = await asyncio.to_thread(
+                    self._genai_client.models.generate_content,
                     model=self._model_name,
                     contents=[EMAIL_EXTRACTION_SYSTEM_PROMPT, user_prompt],
                     config={
@@ -170,7 +173,8 @@ class GeminiProvider:
 
         if self.is_configured:
             try:
-                response = self._genai_client.models.generate_content(
+                response = await asyncio.to_thread(
+                    self._genai_client.models.generate_content,
                     model=self._model_name,
                     contents=[APPLICATION_EMAIL_SYSTEM_PROMPT, user_prompt],
                     config={
@@ -187,18 +191,20 @@ class GeminiProvider:
 
         # Grounded template fallback
         subject = f"Application for {role} — {candidate_name}"
-        matched_str = ", ".join(candidate_skills[:4]) if candidate_skills else "Python and scalable systems"
+        # States only what the profile says: no invented experience.
+        matched_str = ", ".join(candidate_skills[:4])
+        skills_text = f"My skills include {matched_str}. " if matched_str else ""
+        skills_html = f"<p>My skills include <em>{matched_str}</em>.</p>" if matched_str else ""
         body_text = (
             f"Dear {recipient_name or 'Hiring Team'},\n\n"
             f"I am writing to express my strong interest in the {role} position at {company}.\n\n"
-            f"With proven experience in {matched_str}, I am confident in my ability to deliver immediate value to your engineering team. "
-            f"My attached resume details my hands-on accomplishments building and maintaining robust software solutions.\n\n"
+            f"{skills_text}My resume is attached for your consideration.\n\n"
             f"I welcome the opportunity to discuss how my background aligns with {company}'s goals.\n\n"
             f"Best regards,\n"
             f"{candidate_name}\n"
             f"{candidate_email}"
         )
-        body_html = f"<p>Dear {recipient_name or 'Hiring Team'},</p><p>I am writing to express my strong interest in the <strong>{role}</strong> position at <strong>{company}</strong>.</p><p>With proven experience in <em>{matched_str}</em>, I am confident in my ability to deliver immediate value to your engineering team.</p><p>Please find my resume attached for your consideration.</p><p>Best regards,<br><strong>{candidate_name}</strong><br>{candidate_email}</p>"
+        body_html = f"<p>Dear {recipient_name or 'Hiring Team'},</p><p>I am writing to express my strong interest in the <strong>{role}</strong> position at <strong>{company}</strong>.</p>{skills_html}<p>Please find my resume attached for your consideration.</p><p>Best regards,<br><strong>{candidate_name}</strong><br>{candidate_email}</p>"
 
         return ApplicationEmailContent(
             subject=subject,
@@ -212,12 +218,13 @@ class GeminiProvider:
         cleaned = sanitize_input_text(text, 2000)
         if self.is_configured and cleaned:
             try:
-                res = self._genai_client.models.embed_content(
+                res = await asyncio.to_thread(
+                    self._genai_client.models.embed_content,
                     model=self._embedding_model_name,
                     contents=cleaned,
                 )
-                if res.embedding and res.embedding.values:
-                    return list(res.embedding.values)
+                if res.embeddings and res.embeddings[0].values:
+                    return list(res.embeddings[0].values)
             except Exception as e:
                 logger.debug(f"Gemini embedding failed ({e}). Falling back to local vectorizer.")
 

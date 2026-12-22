@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { api } from '../services/api';
+import { api, applicationGroup } from '../services/api';
 import {
   Send,
   CheckCircle2,
@@ -16,6 +16,24 @@ import {
   ChevronRight,
 } from 'lucide-react';
 
+const STATUS_BADGES = {
+  REVIEW: { label: 'Ready For Review', style: 'bg-amber-500/10 text-amber-400 border-amber-500/30' },
+  APPROVED: { label: 'Approved by You', style: 'bg-blue-500/10 text-blue-400 border-blue-500/30' },
+  SUBMITTED: { label: 'Submitted', style: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30' },
+  NEEDS_ACTION: { label: 'Needs Your Action', style: 'bg-red-500/10 text-red-400 border-red-500/30' },
+  INTERVIEW: { label: 'Interviewing', style: 'bg-purple-500/10 text-purple-400 border-purple-500/30' },
+  REJECTED: { label: 'Closed', style: 'bg-slate-800 text-slate-400 border-slate-700' },
+};
+
+// Approval has its own button: it records your consent, not just a stage.
+const STAGES = [
+  { id: 'PENDING_APPROVAL', label: 'Back to review' },
+  { id: 'APPLIED', label: 'Applied' },
+  { id: 'INTERVIEW', label: 'Interview' },
+  { id: 'OFFER', label: 'Offer' },
+  { id: 'REJECTED', label: 'Rejected' },
+];
+
 export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }) {
   const [applications, setApplications] = useState([]);
   const [statusFilter, setStatusFilter] = useState('');
@@ -24,18 +42,14 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
 
   // Edit fields in drawer
   const [coverLetterDraft, setCoverLetterDraft] = useState('');
-  const [answersDraft, setAnswersDraft] = useState([]);
+  const [answers, setAnswers] = useState([]);
   const [isSaving, setIsSaving] = useState(false);
   const [isPreparingNew, setIsPreparingNew] = useState(false);
 
   const fetchApplications = async () => {
     setLoading(true);
     try {
-      const res = await api.getApplications({
-        status: statusFilter || undefined,
-        limit: 50,
-      });
-      setApplications(res.items || []);
+      setApplications((await api.getApplications({ limit: 200 })) || []);
     } catch (err) {
       console.error('Failed to load applications:', err);
     } finally {
@@ -45,7 +59,7 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
 
   useEffect(() => {
     fetchApplications();
-  }, [statusFilter]);
+  }, []);
 
   // Handle incoming prepare request from jobs page / dashboard
   useEffect(() => {
@@ -70,8 +84,13 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
 
   const openApplicationDrawer = (app) => {
     setSelectedApp(app);
-    setCoverLetterDraft(app.cover_letter || '');
-    setAnswersDraft(app.answers || []);
+    setCoverLetterDraft(app.cover_letter_text || '');
+    setAnswers([]);
+    // Screening answers are only in the detail response.
+    api
+      .getApplication(app.id)
+      .then((detail) => setAnswers(detail.answers || []))
+      .catch((err) => console.error('Failed to load answers:', err));
   };
 
   const handleApprove = async () => {
@@ -79,8 +98,7 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
     setIsSaving(true);
     try {
       const updated = await api.approveApplication(selectedApp.id, {
-        cover_letter: coverLetterDraft,
-        answers: answersDraft,
+        edited_cover_letter: coverLetterDraft,
       });
       setSelectedApp(updated);
       fetchApplications();
@@ -119,45 +137,22 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
   };
 
   const getStatusBadge = (status) => {
-    switch (status) {
-      case 'READY_FOR_REVIEW':
-        return (
-          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/30">
-            Ready For Review
-          </span>
-        );
-      case 'APPROVED':
-        return (
-          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-500/10 text-blue-400 border border-blue-500/30">
-            Approved by You
-          </span>
-        );
-      case 'SUBMITTED':
-        return (
-          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-            Submitted
-          </span>
-        );
-      case 'INTERVIEW':
-        return (
-          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-purple-500/10 text-purple-400 border border-purple-500/30">
-            Interviewing
-          </span>
-        );
-      case 'REJECTED':
-        return (
-          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-800 text-slate-400 border border-slate-700">
-            Rejected
-          </span>
-        );
-      default:
-        return (
-          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-800 text-slate-300">
-            {status}
-          </span>
-        );
-    }
+    const { label, style } = STATUS_BADGES[applicationGroup(status)] || {
+      label: status,
+      style: 'bg-slate-800 text-slate-300 border-slate-700',
+    };
+    return (
+      <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${style}`}>
+        {status === 'OFFER' ? 'Offer' : label}
+      </span>
+    );
   };
+
+  const visibleApplications = statusFilter
+    ? applications.filter((app) => applicationGroup(app.status) === statusFilter)
+    : applications;
+  // The server ignores approval of anything already sent or closed.
+  const canApprove = ['REVIEW', 'APPROVED'].includes(applicationGroup(selectedApp?.status));
 
   return (
     <div className="p-8 max-w-7xl mx-auto space-y-6 animate-in fade-in duration-300">
@@ -167,11 +162,11 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
           <h2 className="text-xl font-bold text-white flex items-center gap-2">
             <span>Application Management & Approvals</span>
             <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 font-mono">
-              {applications.length} Packages
+              {visibleApplications.length} Packages
             </span>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Strict human-in-the-loop review. Inspect tailored cover letters & custom Q&A before submitting.
+            Strict human-in-the-loop review. Inspect tailored cover letters & answers before submitting.
           </p>
         </div>
 
@@ -179,9 +174,10 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
         <div className="flex items-center gap-1.5 p-1 bg-slate-900 border border-slate-800 rounded-xl text-xs">
           {[
             { id: '', label: 'All' },
-            { id: 'READY_FOR_REVIEW', label: 'Review Queue' },
+            { id: 'REVIEW', label: 'Review Queue' },
             { id: 'APPROVED', label: 'Approved' },
             { id: 'SUBMITTED', label: 'Submitted' },
+            { id: 'NEEDS_ACTION', label: 'Needs Action' },
             { id: 'INTERVIEW', label: 'Interviews' },
           ].map((tab) => (
             <button
@@ -203,7 +199,7 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
         <div className="p-4 rounded-xl bg-emerald-950/40 border border-emerald-500/30 flex items-center gap-3 animate-pulse">
           <Sparkles className="w-5 h-5 text-emerald-400 animate-spin" />
           <p className="text-xs font-semibold text-emerald-300">
-            AI is analyzing requirements, generating tailored cover letter, and synthesizing screening Q&A answers...
+            AI is analyzing requirements, and writing a tailored cover letter...
           </p>
         </div>
       )}
@@ -213,7 +209,7 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
         <div className="p-12 flex items-center justify-center">
           <div className="w-8 h-8 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
         </div>
-      ) : applications.length === 0 ? (
+      ) : visibleApplications.length === 0 ? (
         <div className="glass-panel p-12 text-center rounded-2xl border border-dashed border-slate-800">
           <Send className="w-10 h-10 text-slate-600 mx-auto mb-3" />
           <p className="text-sm font-semibold text-slate-300">No applications in this view</p>
@@ -223,7 +219,7 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
         </div>
       ) : (
         <div className="space-y-3">
-          {applications.map((app) => (
+          {visibleApplications.map((app) => (
             <div
               key={app.id}
               onClick={() => openApplicationDrawer(app)}
@@ -238,18 +234,22 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
                     Created {new Date(app.created_at).toLocaleDateString()}
                   </span>
                 </div>
-                <h3 className="font-bold text-base text-slate-100">{app.job?.title || 'Job Title'}</h3>
+                <h3 className="font-bold text-base text-slate-100">{app.job_title || 'Job Title'}</h3>
                 <p className="text-xs text-slate-400">
-                  <span className="font-medium text-slate-300">{app.job?.company}</span> • {app.job?.location || 'Remote'}
+                  <span className="font-medium text-slate-300">{app.job_company}</span>
                 </p>
               </div>
 
               <div className="flex items-center gap-4">
                 <div className="text-right hidden sm:block">
-                  <span className="text-[11px] text-slate-400 block font-mono">
-                    {app.answers?.length || 0} Screening Answers
-                  </span>
-                  <span className="text-[11px] text-emerald-400/90 font-medium">Cover Letter Ready</span>
+                  {app.job_match_score != null && (
+                    <span className="text-[11px] text-slate-400 block font-mono">
+                      {Math.round(app.job_match_score)}% Match
+                    </span>
+                  )}
+                  {app.cover_letter_text && (
+                    <span className="text-[11px] text-emerald-400/90 font-medium">Cover Letter Ready</span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -281,8 +281,8 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
                   {getStatusBadge(selectedApp.status)}
                   <span className="text-xs font-mono text-slate-400">Application #{selectedApp.id}</span>
                 </div>
-                <h3 className="font-bold text-lg text-white">{selectedApp.job?.title}</h3>
-                <p className="text-xs text-slate-400">{selectedApp.job?.company} • {selectedApp.job?.location}</p>
+                <h3 className="font-bold text-lg text-white">{selectedApp.job_title}</h3>
+                <p className="text-xs text-slate-400">{selectedApp.job_company}</p>
               </div>
 
               <button
@@ -330,25 +330,18 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
                   <span>Custom Screening Questions & Answers</span>
                 </label>
 
-                {answersDraft.length === 0 ? (
+                {answers.length === 0 ? (
                   <p className="text-slate-500 italic p-3 bg-slate-950 rounded-xl border border-slate-800">
-                    No custom questions detected for this position.
+                    No screening answers saved for this application.
                   </p>
                 ) : (
                   <div className="space-y-3">
-                    {answersDraft.map((ans, idx) => (
-                      <div key={idx} className="p-3.5 bg-slate-950 rounded-xl border border-slate-800 space-y-2">
-                        <p className="font-semibold text-slate-200">{ans.question}</p>
-                        <textarea
-                          rows={3}
-                          value={ans.answer}
-                          onChange={(e) => {
-                            const newAnswers = [...answersDraft];
-                            newAnswers[idx].answer = e.target.value;
-                            setAnswersDraft(newAnswers);
-                          }}
-                          className="w-full bg-slate-900 border border-slate-700/80 rounded-lg p-2 text-slate-300 text-xs focus:outline-none focus:border-emerald-500"
-                        />
+                    {answers.map((ans) => (
+                      <div key={ans.id} className="p-3.5 bg-slate-950 rounded-xl border border-slate-800 space-y-2">
+                        <p className="font-semibold text-slate-200">{ans.question_text}</p>
+                        <p className="text-slate-300 whitespace-pre-wrap">
+                          {ans.user_edited_answer || ans.generated_answer}
+                        </p>
                       </div>
                     ))}
                   </div>
@@ -359,17 +352,17 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
               <div className="pt-2">
                 <label className="font-bold text-slate-400 uppercase tracking-wider block mb-2">Update Stage</label>
                 <div className="flex flex-wrap gap-2">
-                  {['READY_FOR_REVIEW', 'APPROVED', 'SUBMITTED', 'INTERVIEW', 'REJECTED'].map((st) => (
+                  {STAGES.map((st) => (
                     <button
-                      key={st}
-                      onClick={() => handleStatusChange(st)}
+                      key={st.id}
+                      onClick={() => handleStatusChange(st.id)}
                       className={`px-3 py-1 rounded-lg text-xs font-medium border ${
-                        selectedApp.status === st
+                        selectedApp.status === st.id
                           ? 'bg-slate-700 text-white border-slate-500'
                           : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
                       }`}
                     >
-                      {st}
+                      {st.label}
                     </button>
                   ))}
                 </div>
@@ -378,9 +371,9 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
 
             {/* Drawer Footer Actions */}
             <div className="p-6 border-t border-slate-800 bg-slate-950 flex items-center justify-between gap-3">
-              {selectedApp.job?.external_url && (
+              {selectedApp.job_url && (
                 <a
-                  href={selectedApp.job.external_url}
+                  href={selectedApp.job_url}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-medium flex items-center gap-1.5 transition-colors"
@@ -392,12 +385,12 @@ export function ApplicationsPage({ activeJobIdForPreparation, onClearActiveJob }
 
               <div className="flex items-center gap-3">
                 <button
-                  disabled={isSaving}
+                  disabled={isSaving || !canApprove}
                   onClick={handleApprove}
                   className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-xl shadow-lg shadow-blue-500/20 flex items-center gap-1.5 transition-all disabled:opacity-50"
                 >
                   <Check className="w-3.5 h-3.5" />
-                  <span>Approve Changes</span>
+                  <span>Approve</span>
                 </button>
 
                 <button

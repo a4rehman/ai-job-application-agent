@@ -21,9 +21,7 @@ export function Header({ onRefreshNeeded }) {
   const fetchNotifications = async () => {
     try {
       const res = await api.getNotifications();
-      if (res && res.items) {
-        setNotifications(res.items);
-      }
+      setNotifications(res || []);
     } catch {
       // ignore
     }
@@ -42,7 +40,7 @@ export function Header({ onRefreshNeeded }) {
     setAutomationSuccessMsg('');
     try {
       const res = await api.triggerAutomationRun();
-      setAutomationSuccessMsg(`Discovered ${res.jobs_discovered} jobs (${res.matches_created} high matches)`);
+      setAutomationSuccessMsg(res.message);
       if (onRefreshNeeded) onRefreshNeeded();
       fetchNotifications();
     } catch (err) {

@@ -7,6 +7,7 @@ import {
   Sparkles,
   ExternalLink,
   Plus,
+  Briefcase,
   Building,
   MapPin,
   DollarSign,
@@ -23,7 +24,6 @@ export function JobsPage({ onPrepareApplication }) {
   const { user } = useAuth();
   const isAdmin = Boolean(user?.is_admin);
   const [jobs, setJobs] = useState([]);
-  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [minMatch, setMinMatch] = useState('');
@@ -41,12 +41,11 @@ export function JobsPage({ onPrepareApplication }) {
     title: '',
     company: '',
     location: 'Remote',
-    workplace_type: 'Remote',
-    employment_type: 'Full-time',
-    source: 'Direct',
-    external_url: '',
+    remote_type: 'REMOTE',
+    employment_type: 'FULL_TIME',
+    job_url: '',
     description: '',
-    skills_required: '',
+    skills: '',
   });
 
   const fetchJobs = async () => {
@@ -54,15 +53,14 @@ export function JobsPage({ onPrepareApplication }) {
     try {
       const params = {
         search,
-        min_match_score: minMatch ? parseFloat(minMatch) : undefined,
+        min_score: minMatch ? parseFloat(minMatch) : undefined,
         status: statusFilter || undefined,
         source: sourceFilter || undefined,
-        workplace_type: workplaceFilter || undefined,
-        limit: 50,
+        remote_type: workplaceFilter || undefined,
+        limit: 200,
       };
       const res = await api.getJobs(params);
-      setJobs(res.items || []);
-      setTotal(res.total || 0);
+      setJobs(res || []);
     } catch (err) {
       console.error('Failed to load jobs:', err);
     } finally {
@@ -82,14 +80,14 @@ export function JobsPage({ onPrepareApplication }) {
   const handleManualJobSubmit = async (e) => {
     e.preventDefault();
     try {
-      const skillsArray = newJobForm.skills_required
+      const skillsArray = newJobForm.skills
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
 
       await api.createJobManual({
         ...newJobForm,
-        skills_required: skillsArray,
+        skills: skillsArray,
       });
 
       setShowAddModal(false);
@@ -97,12 +95,11 @@ export function JobsPage({ onPrepareApplication }) {
         title: '',
         company: '',
         location: 'Remote',
-        workplace_type: 'Remote',
-        employment_type: 'Full-time',
-        source: 'Direct',
-        external_url: '',
+        remote_type: 'REMOTE',
+        employment_type: 'FULL_TIME',
+        job_url: '',
         description: '',
-        skills_required: '',
+        skills: '',
       });
       fetchJobs();
     } catch (err) {
@@ -115,7 +112,7 @@ export function JobsPage({ onPrepareApplication }) {
     try {
       const match = await api.analyzeJob(jobId);
       setJobs((prev) =>
-        prev.map((j) => (j.id === jobId ? { ...j, match, match_score: match.overall_score } : j))
+        prev.map((j) => (j.id === jobId ? { ...j, match_details: match, match_score: match.overall_score } : j))
       );
     } catch (err) {
       alert('Analysis error: ' + err.message);
@@ -143,7 +140,7 @@ export function JobsPage({ onPrepareApplication }) {
           <h2 className="text-xl font-bold text-white flex items-center gap-2">
             <span>Job Opportunities</span>
             <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 font-mono">
-              {total} Total
+              {jobs.length} Shown
             </span>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
@@ -168,7 +165,7 @@ export function JobsPage({ onPrepareApplication }) {
           <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
             type="text"
-            placeholder="Search by title, company, or skills..."
+            placeholder="Search by title or company..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="w-full pl-9 pr-4 py-2 bg-slate-900/90 border border-slate-800 rounded-lg text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 transition-colors"
@@ -207,10 +204,13 @@ export function JobsPage({ onPrepareApplication }) {
             className="bg-slate-900 border border-slate-800 text-slate-300 rounded-lg px-3 py-2 text-xs focus:outline-none focus:border-emerald-500"
           >
             <option value="">All Statuses</option>
-            <option value="DISCOVERED">Discovered</option>
-            <option value="MATCHED">Matched</option>
+            <option value="NEW">Not scored yet</option>
+            <option value="HIGH_MATCH">High match</option>
+            <option value="ANALYZED">Worth a look</option>
+            <option value="LOW_MATCH">Low match</option>
+            <option value="PENDING_APPROVAL">Application prepared</option>
             <option value="APPLIED">Applied</option>
-            <option value="ARCHIVED">Archived</option>
+            <option value="REJECTED">Archived</option>
           </select>
         </div>
       </div>
@@ -229,7 +229,7 @@ export function JobsPage({ onPrepareApplication }) {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {jobs.map((job) => {
-            const score = job.match?.overall_score ?? (job.match_score ?? null);
+            const score = job.match_details?.overall_score ?? null;
             const isAnalyzing = analyzingJobId === job.id;
 
             return (
@@ -242,7 +242,7 @@ export function JobsPage({ onPrepareApplication }) {
                     <div>
                       <div className="flex items-center gap-2">
                         <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
-                          {job.source || 'Direct'}
+                          {job.source_name || 'Direct'}
                         </span>
                         <span className="text-[10px] text-slate-500">
                           {new Date(job.created_at).toLocaleDateString()}
@@ -288,8 +288,8 @@ export function JobsPage({ onPrepareApplication }) {
 
                   {/* Skills Tags */}
                   <div className="mt-4 flex flex-wrap gap-1.5">
-                    {(job.skills_required || []).slice(0, 5).map((skill, sIdx) => {
-                      const isMatching = job.match?.matching_skills?.includes(skill);
+                    {(job.skills || []).slice(0, 5).map((skill, sIdx) => {
+                      const isMatching = job.match_details?.matching_skills?.includes(skill);
                       return (
                         <span
                           key={sIdx}
@@ -303,9 +303,9 @@ export function JobsPage({ onPrepareApplication }) {
                         </span>
                       );
                     })}
-                    {(job.skills_required || []).length > 5 && (
+                    {(job.skills || []).length > 5 && (
                       <span className="text-[10px] text-slate-500 px-1 py-0.5">
-                        +{job.skills_required.length - 5} more
+                        +{job.skills.length - 5} more
                       </span>
                     )}
                   </div>
@@ -319,9 +319,9 @@ export function JobsPage({ onPrepareApplication }) {
                 {/* Footer Actions */}
                 <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    {job.external_url && (
+                    {job.job_url && (
                       <a
-                        href={job.external_url}
+                        href={job.job_url}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="p-1.5 rounded-lg bg-slate-800/60 hover:bg-slate-700 text-slate-400 hover:text-slate-200 transition-colors"
@@ -343,12 +343,12 @@ export function JobsPage({ onPrepareApplication }) {
                       onClick={() =>
                         handleStatusChange(
                           job.id,
-                          job.status === 'ARCHIVED' ? 'DISCOVERED' : 'ARCHIVED'
+                          job.status === 'REJECTED' ? 'NEW' : 'REJECTED'
                         )
                       }
                       className="text-[11px] text-slate-500 hover:text-slate-300 transition-colors"
                     >
-                      {job.status === 'ARCHIVED' ? 'Restore' : 'Archive'}
+                      {job.status === 'REJECTED' ? 'Restore' : 'Archive'}
                     </button>}
 
                     <button
@@ -420,13 +420,13 @@ export function JobsPage({ onPrepareApplication }) {
                 <div>
                   <label className="block text-slate-400 mb-1">Workplace</label>
                   <select
-                    value={newJobForm.workplace_type}
-                    onChange={(e) => setNewJobForm({ ...newJobForm, workplace_type: e.target.value })}
+                    value={newJobForm.remote_type}
+                    onChange={(e) => setNewJobForm({ ...newJobForm, remote_type: e.target.value })}
                     className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-emerald-500"
                   >
-                    <option value="Remote">Remote</option>
-                    <option value="Hybrid">Hybrid</option>
-                    <option value="Onsite">Onsite</option>
+                    <option value="REMOTE">Remote</option>
+                    <option value="HYBRID">Hybrid</option>
+                    <option value="ONSITE">Onsite</option>
                   </select>
                 </div>
                 <div>
@@ -436,9 +436,9 @@ export function JobsPage({ onPrepareApplication }) {
                     onChange={(e) => setNewJobForm({ ...newJobForm, employment_type: e.target.value })}
                     className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-emerald-500"
                   >
-                    <option value="Full-time">Full-time</option>
-                    <option value="Contract">Contract</option>
-                    <option value="Part-time">Part-time</option>
+                    <option value="FULL_TIME">Full-time</option>
+                    <option value="CONTRACT">Contract</option>
+                    <option value="PART_TIME">Part-time</option>
                   </select>
                 </div>
               </div>
@@ -447,8 +447,8 @@ export function JobsPage({ onPrepareApplication }) {
                 <label className="block text-slate-400 mb-1">External Job Posting URL</label>
                 <input
                   type="url"
-                  value={newJobForm.external_url}
-                  onChange={(e) => setNewJobForm({ ...newJobForm, external_url: e.target.value })}
+                  value={newJobForm.job_url}
+                  onChange={(e) => setNewJobForm({ ...newJobForm, job_url: e.target.value })}
                   placeholder="https://boards.greenhouse.io/..."
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-emerald-500"
                 />
@@ -458,8 +458,8 @@ export function JobsPage({ onPrepareApplication }) {
                 <label className="block text-slate-400 mb-1">Required Skills (comma-separated)</label>
                 <input
                   type="text"
-                  value={newJobForm.skills_required}
-                  onChange={(e) => setNewJobForm({ ...newJobForm, skills_required: e.target.value })}
+                  value={newJobForm.skills}
+                  onChange={(e) => setNewJobForm({ ...newJobForm, skills: e.target.value })}
                   placeholder="Python, PyTorch, FastAPI, Docker, LangChain"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-emerald-500"
                 />
@@ -489,7 +489,7 @@ export function JobsPage({ onPrepareApplication }) {
                   type="submit"
                   className="px-4 py-2 bg-emerald-500 hover:bg-emerald-600 text-white font-medium rounded-lg shadow-md shadow-emerald-500/20"
                 >
-                  Save Job & Auto-Analyze
+                  Save Job
                 </button>
               </div>
             </form>
@@ -515,21 +515,21 @@ export function JobsPage({ onPrepareApplication }) {
             </div>
 
             {/* AI Match Explanation */}
-            {selectedJobForDetails.match && (
+            {selectedJobForDetails.match_details && (
               <div className="p-4 rounded-xl bg-emerald-950/20 border border-emerald-500/30 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider">AI Semantic Match Analysis</span>
                   <span className="text-sm font-mono font-bold text-emerald-300">
-                    {Math.round(selectedJobForDetails.match.overall_score)}%
+                    {Math.round(selectedJobForDetails.match_details.overall_score)}%
                   </span>
                 </div>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  {selectedJobForDetails.match.match_rationale || 'High alignment with candidate technical profile.'}
+                  {selectedJobForDetails.match_details.reasoning}
                 </p>
                 <div className="flex flex-wrap gap-2 pt-2">
                   <div className="text-[11px] text-emerald-400">
                     <span className="font-semibold">Matching: </span>
-                    {selectedJobForDetails.match.matching_skills?.join(', ') || 'Core stack'}
+                    {selectedJobForDetails.match_details.matching_skills?.join(', ') || 'none found'}
                   </div>
                 </div>
               </div>

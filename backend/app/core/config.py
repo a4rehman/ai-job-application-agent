@@ -58,8 +58,6 @@ class Settings(BaseSettings):
     HF_API_TOKEN: str = ""
     HF_LLM_MODEL: str = "meta-llama/Meta-Llama-3-8B-Instruct"
     HF_EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
-    HF_INFERENCE_MODE: str = "hosted"  # "hosted" or "self"
-    USE_MOCK_AI_FALLBACK: bool = True  # Allows full offline functional test without live LLM API key
     
     # Decision Engine Thresholds (Scores between 0.0 and 1.0)
     HIGH_MATCH_THRESHOLD: float = 0.85
@@ -170,6 +168,11 @@ class Settings(BaseSettings):
                 return json.loads(v)
             return [o.strip() for o in v.split(",") if o.strip()]
         return v
+
+    @field_validator("SMTP_PORT", mode="before")
+    def default_blank_smtp_port(cls, v):
+        # An unset GitHub Actions secret arrives as "", not as missing.
+        return 587 if isinstance(v, str) and not v.strip() else v
 
     @field_validator("SECRET_KEY", mode="before")
     def validate_secret_key(cls, v, info):

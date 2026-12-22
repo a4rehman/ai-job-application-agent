@@ -67,7 +67,7 @@ export function AnalyticsPage() {
         <div className="glass-card p-5 rounded-2xl space-y-2">
           <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">High Match Pool</span>
           <p className="text-3xl font-extrabold text-emerald-400">{analytics?.high_matches_count || 0}</p>
-          <p className="text-[11px] text-slate-500 font-mono">≥ 80% AI match rating</p>
+          <p className="text-[11px] text-slate-500 font-mono">≥ 90% AI match rating</p>
         </div>
 
         <div className="glass-card p-5 rounded-2xl space-y-2">

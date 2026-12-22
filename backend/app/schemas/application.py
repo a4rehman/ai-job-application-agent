@@ -72,13 +72,14 @@ class ApplicationDetailResponse(ApplicationResponse):
     job_details: Optional[Dict[str, Any]] = None
 
 class PrepareApplicationRequest(BaseModel):
-    job_id: int
+    job_id: Optional[int] = None  # may come from the URL instead
     resume_id: Optional[int] = None
     custom_instructions: Optional[str] = None
 
 class ApprovalRequest(BaseModel):
-    application_id: int
-    approved: bool
+    # The application is named by the URL.
+    application_id: Optional[int] = None
+    approved: bool = True
     edited_cover_letter: Optional[str] = None
     notes: Optional[str] = None
 

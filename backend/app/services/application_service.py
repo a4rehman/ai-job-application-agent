@@ -7,7 +7,7 @@ from app.models.application import Application, ApplicationAnswer, ApplicationSt
 from app.models.user import User, UserProfile
 from app.models.resume import Resume, Skill
 from app.ai.cover_letter import cover_letter_generator
-from app.ai.client import ai_client
+from app.ai.client import AIUnavailableError, ai_client
 from app.ai.prompts import QA_GENERATOR_SYSTEM_PROMPT
 from app.services.notification_service import notification_service
 from app.services.audit_service import audit_service
@@ -97,7 +97,7 @@ class ApplicationService:
         custom_pitch = (
             f"I bring strong experience in {', '.join(matching_skills[:4])} "
             f"which directly aligns with your requirements for {job.title} at {job.company}."
-        )
+        ) if matching_skills else ""
 
         # Create or update application record
         existing_q = await db.execute(
@@ -215,9 +215,11 @@ class ApplicationService:
 
         try:
             data = json.loads(raw)
-            answer = data.get("answer", raw)
-        except Exception:
-            answer = raw
+        except ValueError:
+            data = {"answer": raw}  # plain text instead of JSON
+        answer = data.get("answer") if isinstance(data, dict) else None
+        if not isinstance(answer, str) or not answer.strip():
+            raise AIUnavailableError("The AI reply did not contain an answer")
 
         qa = ApplicationAnswer(
             application_id=application.id,

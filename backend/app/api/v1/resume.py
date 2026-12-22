@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from app.api.deps import get_db, get_current_user
 from app.core.config import settings
+from app.core.logging_config import logger
 from app.models.user import User, UserProfile
 from app.models.resume import Resume, ResumeVersion, Skill
 from app.models.job import Job
@@ -96,15 +97,16 @@ async def upload_resume(
     db.add(resume)
     await db.flush()
 
-    # Automatically populate/update User Profile skills if candidate has none or to enrich
+    # Add skills the user does not have yet. Compared in Python, so "%" or "_"
+    # in a name is not a wildcard and a skill listed twice is added once.
+    known_res = await db.execute(select(Skill.name).where(Skill.user_id == current_user.id))
+    known_skills = {name.strip().lower() for name in known_res.scalars().all()}
     for skill_name in parsed_data.skills:
         skill_clean = skill_name.strip()
         if not skill_clean:
             continue
-        existing_skill = await db.execute(
-            select(Skill).where(Skill.user_id == current_user.id, Skill.name.ilike(skill_clean))
-        )
-        if not existing_skill.scalar_one_or_none():
+        if skill_clean.lower() not in known_skills:
+            known_skills.add(skill_clean.lower())
             new_skill = Skill(
                 user_id=current_user.id,
                 name=skill_clean,
@@ -181,15 +183,16 @@ async def get_primary_resume(
 ):
     result = await db.execute(
         select(Resume).where(Resume.user_id == current_user.id, Resume.is_primary == True)
+        .order_by(Resume.created_at.desc()).limit(1)
     )
-    resume = result.scalar_one_or_none()
+    resume = result.scalars().first()
     if not resume:
         # Fetch the latest one
         fallback = await db.execute(
-            select(Resume).where(Resume.user_id == current_user.id).order_by(Resume.created_at.desc())
+            select(Resume).where(Resume.user_id == current_user.id).order_by(Resume.created_at.desc()).limit(1)
         )
-        resume = fallback.scalar_one_or_none()
-        
+        resume = fallback.scalars().first()
+
     if not resume:
         raise HTTPException(status_code=404, detail="No resume found. Please upload a resume first.")
     return resume
@@ -241,28 +244,24 @@ async def optimize_resume_for_job(
         f"Candidate Raw Resume:\n{resume.raw_text[:6000]}"
     )
 
-    raw_response = await ai_client.generate_chat_completion(
-        system_prompt=RESUME_OPTIMIZATION_SYSTEM_PROMPT,
-        user_prompt=user_prompt,
-        temperature=0.2,
-        response_format_json=True
-    )
-
     try:
+        raw_response = await ai_client.generate_chat_completion(
+            system_prompt=RESUME_OPTIMIZATION_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            temperature=0.2,
+            response_format_json=True
+        )
         data = json.loads(raw_response)
         bullets = [OptimizedBullet(**b) for b in data.get("optimized_bullets", [])]
-        headline = data.get("suggested_headline", f"{job.title} | AI Specialist")
+        headline = data.get("suggested_headline") or job.title
         keywords = data.get("keyword_alignment", job.skills or [])
     except Exception as e:
-        bullets = [
-            OptimizedBullet(
-                original="Built AI applications and data microservices.",
-                optimized=f"Architected scalable {job.title} microservices and high-throughput AI pipelines aligned with {job.company}'s technology stack.",
-                reason="Aligns terminology with target job requirements while maintaining factual accuracy."
-            )
-        ]
-        headline = f"Experienced {job.title}"
-        keywords = job.skills or ["Python", "FastAPI", "AI"]
+        # Never fill in bullets here: made-up experience would end up on a resume.
+        logger.warning(f"Resume optimization failed: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="The AI service is not available right now, so the resume was not changed. Try again later.",
+        )
 
     # Save as ResumeVersion
     version = ResumeVersion(

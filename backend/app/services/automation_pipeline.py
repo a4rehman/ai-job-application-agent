@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, func
+from sqlalchemy import select, update, func, or_
 from app.core.database import AsyncSessionLocal
 from app.core.config import settings
 from app.core.logging_config import logger
@@ -27,8 +27,6 @@ class AutomationPipeline:
     and multi-mode execution (SAFE_MODE, ASSISTED_MODE, AUTHORIZED_AUTO_MODE).
     """
 
-    LOCK_STALE_AFTER_SECONDS = 3600
-
     def __init__(self):
         self.run_id = ""
         self.metrics = {
@@ -46,19 +44,43 @@ class AutomationPipeline:
             "notifications_sent": 0,
         }
 
-    async def acquire_lock(self, db: AsyncSession) -> bool:
-        """Acquire a database-backed run lock to prevent overlapping cycles."""
+    @staticmethod
+    def _run_age(run: SchedulerRun, now: datetime) -> float:
+        """Seconds since the run started. SQLite returns naive UTC datetimes."""
+        started = run.started_at
+        if started is None:
+            return 0.0
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        return (now - started).total_seconds()
+
+    async def acquire_lock(
+        self, db: AsyncSession, user_id: Optional[int] = None, before_id: Optional[int] = None
+    ) -> bool:
+        """True when no conflicting cycle is running.
+
+        A run for everyone conflicts with another run for everyone. One user's
+        run conflicts with a run for everyone and with that user's own. (A run
+        for everyone skips users who are mid-run; see ``run_cycle``.)
+        ``before_id`` limits the check to runs that claimed the lock earlier.
+        """
         lock_timeout = settings.SCHEDULER_LOCK_TIMEOUT_SECONDS
         now = datetime.now(timezone.utc)
 
-        result = await db.execute(
-            select(SchedulerRun).where(SchedulerRun.status == RunStatus.RUNNING)
-        )
-        running_runs = result.scalars().all()
+        query = select(SchedulerRun).where(SchedulerRun.status == RunStatus.RUNNING)
+        if user_id is None:
+            query = query.where(SchedulerRun.created_by.is_(None))
+        else:
+            query = query.where(
+                or_(SchedulerRun.created_by.is_(None), SchedulerRun.created_by == user_id)
+            )
+        if before_id is not None:
+            query = query.where(SchedulerRun.id < before_id)
+        running_runs = (await db.execute(query)).scalars().all()
 
         blocked = False
         for run in running_runs:
-            age = (now - run.started_at).total_seconds() if run.started_at else 0
+            age = self._run_age(run, now)
             if age < lock_timeout:
                 logger.info(f"Another automation cycle is active (run={run.run_id}, age={age:.0f}s). Exiting.")
                 blocked = True
@@ -74,9 +96,50 @@ class AutomationPipeline:
         await db.flush()
         return True
 
-    async def release_lock(self, db: AsyncSession):
-        """Releases the run lock."""
-        pass
+    async def _claim_run(
+        self, db: AsyncSession, user_id: Optional[int], started_at: datetime
+    ) -> bool:
+        """Take the run lock: a committed RUNNING row that other workers can see.
+
+        Two workers can both find the lock free and insert. The row with the
+        lower id wins and the other one steps back.
+        """
+        if not await self.acquire_lock(db, user_id):
+            return False
+        run = SchedulerRun(
+            run_id=self.run_id, status=RunStatus.RUNNING,
+            started_at=started_at, created_by=user_id,
+        )
+        db.add(run)
+        await db.commit()
+        if await self.acquire_lock(db, user_id, before_id=run.id):
+            return True
+        await self._finish_without_work(db, RunStatus.SKIPPED, "duplicate_run")
+        return False
+
+    async def _finish_without_work(self, db: AsyncSession, status: str, reason: str):
+        """Close this cycle's row when it ends before doing any work."""
+        await db.execute(
+            update(SchedulerRun)
+            .where(SchedulerRun.run_id == self.run_id)
+            .values(status=status, error_message=reason, finished_at=datetime.now(timezone.utc))
+        )
+        await db.commit()
+
+    async def _user_run_active(self, db: AsyncSession, user_id: int) -> bool:
+        """True when this user's own run is in progress in another worker."""
+        res = await db.execute(
+            select(SchedulerRun).where(
+                SchedulerRun.status == RunStatus.RUNNING,
+                SchedulerRun.created_by == user_id,
+                SchedulerRun.run_id != self.run_id,
+            )
+        )
+        now = datetime.now(timezone.utc)
+        return any(
+            self._run_age(r, now) < settings.SCHEDULER_LOCK_TIMEOUT_SECONDS
+            for r in res.scalars().all()
+        )
 
     async def run_cycle(
         self,
@@ -87,6 +150,22 @@ class AutomationPipeline:
         discover: bool = True,
     ) -> Dict[str, Any]:
         """Execute one automation cycle.
+
+        Each cycle runs on its own instance: the shared ``automation_pipeline``
+        serves many requests, and counters kept on it added up across runs and
+        mixed one user's numbers into another's.
+        """
+        return await type(self)()._run_cycle(db, user_id, dry_run, mode, discover)
+
+    async def _run_cycle(
+        self,
+        db: AsyncSession,
+        user_id: Optional[int],
+        dry_run: Optional[bool],
+        mode: Optional[str],
+        discover: bool,
+    ) -> Dict[str, Any]:
+        """The cycle itself.
 
         Discovery is shared: new jobs are fetched once per cycle. Matching,
         preparation and submission then run separately for each active user
@@ -105,7 +184,7 @@ class AutomationPipeline:
 
         try:
             # Phase 1: Acquire lock
-            lock_acquired = await self.acquire_lock(db)
+            lock_acquired = await self._claim_run(db, user_id, started_at)
             if not lock_acquired:
                 logger.info("Another automation cycle is already running. Skipping duplicate run.")
                 return {"status": RunStatus.SKIPPED, "reason": "duplicate_run"}
@@ -115,17 +194,20 @@ class AutomationPipeline:
                 user = await db.get(User, user_id)
                 if not user or not user.is_active:
                     logger.warning("No active user found.")
+                    await self._finish_without_work(db, RunStatus.INCOMPLETE, "no_user")
                     return {"status": RunStatus.INCOMPLETE, "reason": "no_user"}
                 prof_res = await db.execute(select(UserProfile).where(UserProfile.user_id == user_id))
                 profile = prof_res.scalar_one_or_none()
                 if not profile or not profile.full_name:
                     logger.warning("User profile incomplete.")
+                    await self._finish_without_work(db, RunStatus.INCOMPLETE, "profile_incomplete")
                     return {"status": RunStatus.INCOMPLETE, "reason": "profile_incomplete"}
                 user_ids = [user_id]
             else:
                 user_ids = await job_analyzer_worker.active_user_ids(db)
                 if not user_ids:
                     logger.warning("No active user found.")
+                    await self._finish_without_work(db, RunStatus.INCOMPLETE, "no_user")
                     return {"status": RunStatus.INCOMPLETE, "reason": "no_user"}
 
             # Phase 3: Shared job discovery & deduplication (once per cycle)
@@ -144,6 +226,9 @@ class AutomationPipeline:
             self.metrics["users_failed"] = 0
             for uid in user_ids:
                 try:
+                    if user_id is None and await self._user_run_active(db, uid):
+                        logger.info(f"User #{uid} has their own run in progress; skipping.")
+                        continue
                     user_metrics = await self._run_for_user(db, uid, is_dry, auto_mode)
                     for key, val in user_metrics.items():
                         self.metrics[key] = self.metrics.get(key, 0) + val

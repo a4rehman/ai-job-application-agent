@@ -60,18 +60,17 @@ class ResumeParserService:
             return ParsedResumeData()
 
         user_prompt = f"Extract structured data from the following resume text:\n\n{raw_text[:12000]}"
-        raw_response = await ai_client.generate_chat_completion(
-            system_prompt=RESUME_PARSING_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            temperature=0.1,
-            response_format_json=True
-        )
-
         try:
+            raw_response = await ai_client.generate_chat_completion(
+                system_prompt=RESUME_PARSING_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                temperature=0.1,
+                response_format_json=True
+            )
             parsed_dict = json.loads(raw_response)
             return ParsedResumeData(**parsed_dict)
         except Exception as e:
-            logger.warning(f"Failed to parse LLM json for resume ({e}). Attempting regex fallback.")
+            logger.warning(f"AI resume parsing unavailable ({e}). Using the rule-based parser.")
             # Fallback heuristic parser
             return ResumeParserService._fallback_regex_parser(raw_text)
 

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+import threading
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
@@ -19,7 +20,7 @@ from app.core.config import settings
 from app.core.logging_config import logger
 from app.core.security import verify_password
 from app.models.user import User, UserProfile
-from app.models.job import Job, JobMatch, JobStatus, SchedulerRun, JobSourceConfig, RunStatus, JobSourceHealth
+from app.models.job import Job, JobMatch, SchedulerRun, JobSourceConfig, RunStatus, JobSourceHealth
 from app.models.application import (
     Application,
     ApplicationStatus,
@@ -105,17 +106,21 @@ st.markdown("""
 # ==============================================================================
 # --- Async Execution Helper ---
 # ==============================================================================
+@st.cache_resource
+def _background_loop() -> asyncio.AbstractEventLoop:
+    """One event loop for the whole process, on its own thread.
+
+    Pooled database connections belong to the loop that opened them, so a new
+    loop per call (asyncio.run) broke on the second query against PostgreSQL.
+    """
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, name="db-event-loop", daemon=True).start()
+    return loop
+
+
 def run_async(coro):
     """Executes an async coroutine synchronously inside Streamlit."""
-    try:
-        loop = asyncio.get_event_loop()
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-    if loop.is_running():
-        import nest_asyncio
-        nest_asyncio.apply()
-    return asyncio.run(coro)
+    return asyncio.run_coroutine_threadsafe(coro, _background_loop()).result()
 
 
 # ==============================================================================
@@ -158,24 +163,33 @@ async def _verify_auth(password_input: str) -> bool:
 
 async def _get_current_user_id() -> int:
     async with AsyncSessionLocal() as db:
-        res = await db.execute(select(User.id).where(User.is_active == True).limit(1))
+        res = await db.execute(
+            select(User.id).where(User.is_active == True)
+            .order_by(User.is_admin.desc(), User.id).limit(1)
+        )
         uid = res.scalar_one_or_none()
         return uid or 1
 
 
-async def _get_dashboard_metrics():
-    """Queries all summary statistics directly from the database."""
+async def _get_dashboard_metrics(user_id: int):
+    """Queries all summary statistics directly from the database.
+
+    Matches and the review queue are this user's own; the rest is system-wide.
+    """
     async with AsyncSessionLocal() as db:
         total_jobs = (await db.execute(select(func.count(Job.id)))).scalar() or 0
-        high_matches = (await db.execute(select(func.count(Job.id)).where(Job.status == JobStatus.HIGH_MATCH))).scalar() or 0
+        high_matches = (await db.execute(select(func.count(JobMatch.id)).where(
+            JobMatch.user_id == user_id, JobMatch.decision == "HIGH_MATCH"
+        ))).scalar() or 0
         human_reviews = (await db.execute(select(func.count(Application.id)).where(
+            Application.user_id == user_id,
             Application.status.in_([ApplicationStatus.REVIEW_REQUESTED, ApplicationStatus.PENDING_APPROVAL])
         ))).scalar() or 0
         submitted = (await db.execute(select(func.count(Application.id)).where(
-            Application.status.in_([ApplicationStatus.SUBMITTED, ApplicationStatus.APPLIED, ApplicationStatus.VERIFIED])
+            Application.status.in_(ApplicationStatus.sent_states())
         ))).scalar() or 0
         email_apps = (await db.execute(select(func.count(OutboundEmail.id)).where(
-            OutboundEmail.email_type == "APPLICATION"
+            OutboundEmail.email_type == "APPLICATION", OutboundEmail.status == "SENT"
         ))).scalar() or 0
         action_needed = (await db.execute(select(func.count(Application.id)).where(
             Application.status == ApplicationStatus.NEEDS_ACTION
@@ -184,9 +198,10 @@ async def _get_dashboard_metrics():
             Application.status == ApplicationStatus.FAILED
         ))).scalar() or 0
 
-        # Check for active running lock
+        # A run older than the lock timeout crashed; the next run clears it.
+        lock_since = datetime.now(timezone.utc) - timedelta(seconds=settings.SCHEDULER_LOCK_TIMEOUT_SECONDS)
         active_run_q = await db.execute(
-            select(SchedulerRun).where(SchedulerRun.status == RunStatus.RUNNING).order_by(SchedulerRun.started_at.desc()).limit(1)
+            select(SchedulerRun).where(SchedulerRun.status == RunStatus.RUNNING, SchedulerRun.started_at >= lock_since).order_by(SchedulerRun.started_at.desc()).limit(1)
         )
         active_run = active_run_q.scalar_one_or_none()
 
@@ -197,17 +212,14 @@ async def _get_dashboard_metrics():
             select(func.count(Job.id)).where(Job.created_at >= since_24h)
         )).scalar() or 0
         analyzed_24h = (await db.execute(
-            select(func.count(Job.id)).where(
-                Job.status.in_([
-                    JobStatus.HIGH_MATCH, JobStatus.ANALYZED,
-                    JobStatus.LOW_MATCH, JobStatus.APPLIED,
-                ]),
-                Job.updated_at >= since_24h,
+            select(func.count(JobMatch.id)).where(
+                JobMatch.user_id == user_id, JobMatch.analyzed_at >= since_24h,
             )
         )).scalar() or 0
         high_matches_24h = (await db.execute(
-            select(func.count(Job.id)).where(
-                Job.status == JobStatus.HIGH_MATCH, Job.updated_at >= since_24h
+            select(func.count(JobMatch.id)).where(
+                JobMatch.user_id == user_id, JobMatch.decision == "HIGH_MATCH",
+                JobMatch.analyzed_at >= since_24h,
             )
         )).scalar() or 0
 
@@ -269,17 +281,26 @@ async def _get_dashboard_metrics():
         }
 
 
-async def _get_all_jobs(limit: int = 150):
+async def _get_all_jobs(user_id: int, limit: int = 150):
+    """Jobs with this user's own match (None when not scored yet), best first."""
     async with AsyncSessionLocal() as db:
-        res = await db.execute(select(Job).order_by(Job.match_score.desc(), Job.discovered_at.desc()).limit(limit))
-        return res.scalars().all()
+        res = await db.execute(
+            select(Job, JobMatch)
+            .outerjoin(JobMatch, (JobMatch.job_id == Job.id) & (JobMatch.user_id == user_id))
+            .order_by(func.coalesce(JobMatch.overall_score, -1.0).desc(), Job.discovered_at.desc())
+            .limit(limit)
+        )
+        return [(job, match) for job, match in res.all()]
 
 
-async def _get_review_applications():
+async def _get_review_applications(user_id: int):
     async with AsyncSessionLocal() as db:
         res = await db.execute(
             select(Application)
-            .where(Application.status.in_([ApplicationStatus.REVIEW_REQUESTED, ApplicationStatus.PENDING_APPROVAL]))
+            .where(
+                Application.user_id == user_id,
+                Application.status.in_([ApplicationStatus.REVIEW_REQUESTED, ApplicationStatus.PENDING_APPROVAL]),
+            )
             .order_by(Application.created_at.desc())
         )
         return res.scalars().all()
@@ -315,12 +336,6 @@ async def _get_audit_logs():
             select(AuditLog).order_by(AuditLog.timestamp.desc()).limit(50)
         )
         return res.scalars().all()
-
-
-async def _get_job_match(job_id: int):
-    async with AsyncSessionLocal() as db:
-        res = await db.execute(select(JobMatch).where(JobMatch.job_id == job_id).limit(1))
-        return res.scalar_one_or_none()
 
 
 async def _get_automation_settings(user_id: int):
@@ -370,7 +385,7 @@ if not st.session_state.is_authenticated:
 # --- AUTHENTICATED DASHBOARD ---
 # ==============================================================================
 user_id = run_async(_get_current_user_id())
-metrics = run_async(_get_dashboard_metrics())
+metrics = run_async(_get_dashboard_metrics(user_id))
 
 # Sidebar controls
 with st.sidebar:
@@ -506,20 +521,18 @@ with tabs[0]:
     with col_dry:
         force_dry_run = st.checkbox("Dry Run (No live outbound actions)", value=bool(settings.DRY_RUN))
 
+    # Kept across st.rerun(), which would otherwise wipe the message at once.
+    last_result = st.session_state.pop("cycle_result", None)
+    if last_result:
+        getattr(st, last_result[0])(last_result[1])
+
     if col_btn.button("▶️ RUN JOB DISCOVERY & APPLY", type="primary", use_container_width=True):
         if metrics.get("active_run"):
             st.error(f"Cannot start: Automation run `{metrics['active_run'].run_id}` is already in progress.")
         else:
             progress_box = st.status("Executing Automation Pipeline...", expanded=True)
             with progress_box:
-                st.write(f"✓ Connected to {_DB_LABEL}...")
-                st.write("✓ Candidate Profile & Verified Skills loaded...")
-                st.write("✓ Remote job sources polled (WeWorkRemotely, Remotive, Arbeitnow)...")
-                st.write("✓ Deduplicated against application history...")
-                st.write(f"✓ Gemini Decision Engine evaluating jobs ({settings.GEMINI_MODEL})...")
-                st.write("✓ 7-Factor explainable matching calculated...")
-                st.write("✓ Applications and email packages prepared...")
-                st.write("✓ Event notifications dispatched...")
+                st.write("Finding jobs, scoring them and preparing applications. This can take a few minutes.")
 
                 async def _execute_pipeline():
                     async with AsyncSessionLocal() as db:
@@ -531,12 +544,22 @@ with tabs[0]:
                         )
 
                 res = run_async(_execute_pipeline())
-                progress_box.update(label="Automation Cycle Finished!", state="complete", expanded=False)
+                m = res.get("metrics", {})
+                counts = (
+                    f"{m.get('jobs_new', 0)} new jobs, {m.get('jobs_analyzed', 0)} scored, "
+                    f"{m.get('applications_prepared', 0)} applications prepared, {m.get('failures', 0)} failures"
+                )
+                succeeded = res.get("status") == RunStatus.SUCCESS
+                progress_box.update(
+                    label="Automation Cycle Finished!" if succeeded else f"Cycle ended: {res.get('status')}",
+                    state="complete" if succeeded else "error", expanded=False,
+                )
 
-            if res.get("status") == "completed":
-                st.success(f"Cycle completed successfully! Run ID: `{res.get('run_id')}`")
+            if succeeded:
+                st.session_state.cycle_result = ("success", f"Cycle completed: {counts}. Run ID: `{res.get('run_id')}`")
             else:
-                st.warning(f"Cycle finished with status: {res.get('status')} ({res.get('reason', res.get('error', ''))})")
+                why = res.get("reason") or res.get("error") or counts
+                st.session_state.cycle_result = ("warning", f"Cycle finished with status {res.get('status')}: {why}")
             st.rerun()
 
 
@@ -547,7 +570,7 @@ with tabs[1]:
     st.markdown("### 🎯 High Match & Human Review Queue")
     st.markdown("Review candidate fits, inspect explainable match scores, edit materials, and approve or reject submissions.")
 
-    review_apps = run_async(_get_review_applications())
+    review_apps = run_async(_get_review_applications(user_id))
 
     if not review_apps:
         st.info("🎉 The review queue is clear! No applications currently awaiting human approval.")
@@ -556,14 +579,16 @@ with tabs[1]:
             async def _load_job_and_match(app_obj):
                 async with AsyncSessionLocal() as db:
                     j = (await db.execute(select(Job).where(Job.id == app_obj.job_id))).scalar_one_or_none()
-                    m = (await db.execute(select(JobMatch).where(JobMatch.job_id == app_obj.job_id))).scalar_one_or_none()
+                    m = (await db.execute(select(JobMatch).where(
+                        JobMatch.job_id == app_obj.job_id, JobMatch.user_id == app_obj.user_id
+                    ).limit(1))).scalars().first()
                     return j, m
 
             job_item, match_item = run_async(_load_job_and_match(app))
             if not job_item:
                 continue
 
-            score = job_item.match_score or (match_item.overall_score if match_item else 0.0)
+            score = match_item.overall_score if match_item else 0.0
             score_badge = "high-match-badge" if score >= 85 else "review-badge"
 
             with st.container(border=True):
@@ -631,29 +656,31 @@ with tabs[1]:
 # ==============================================================================
 with tabs[2]:
     st.markdown("### 📋 Monitored Job Board")
-    jobs_list = run_async(_get_all_jobs())
+    jobs_list = run_async(_get_all_jobs(user_id))
 
     c_search, c_min = st.columns([3, 1])
     search_q = c_search.text_input("Search job title, company, or skills...", placeholder="e.g. Python, AI Engineer, Remote...")
     min_score_filter = c_min.slider("Min Match Score", 0, 100, 0)
 
     filtered_jobs = [
-        j for j in jobs_list
+        (j, m) for j, m in jobs_list
         if (not search_q or search_q.lower() in (j.title or "").lower() or search_q.lower() in (j.company or "").lower() or any(search_q.lower() in (s or "").lower() for s in (j.skills or [])))
-        and (j.match_score or 0) >= min_score_filter
+        and (m.overall_score if m else 0) >= min_score_filter
     ]
 
     st.markdown(f"**Displaying {len(filtered_jobs)} jobs**")
 
-    for j in filtered_jobs[:50]:
-        badge_cls = "high-match-badge" if (j.match_score or 0) >= 85 else ("review-badge" if (j.match_score or 0) >= 70 else "low-badge")
+    for j, m in filtered_jobs[:50]:
+        j_score = m.overall_score if m else 0
+        badge_cls = "high-match-badge" if j_score >= 85 else ("review-badge" if j_score >= 70 else "low-badge")
+        score_label = f"{j_score:.0f}% MATCH" if m else "NOT SCORED"
         with st.container(border=True):
             col_a, col_b = st.columns([4, 2])
             with col_a:
                 st.markdown(f"**{j.title}** — {j.company}")
                 st.caption(f"📍 {j.location} · {j.remote_type} · via {j.source_name} · Discovered: {j.discovered_at.strftime('%Y-%m-%d %H:%M') if j.discovered_at else 'Recent'}")
             with col_b:
-                st.markdown(f"<span class='{badge_cls}'>{j.match_score or 0:.0f}% MATCH</span> · `{j.status}`", unsafe_allow_html=True)
+                st.markdown(f"<span class='{badge_cls}'>{score_label}</span> · `{m.decision if m else 'NEW'}`", unsafe_allow_html=True)
                 if j.job_url:
                     st.markdown(f"[Open Job ↗]({j.job_url})")
             skills_pills = " ".join(f"<span class='skill-pill'>{s}</span>" for s in (j.skills or [])[:8])
@@ -722,8 +749,8 @@ with tabs[5]:
     c_m1, c_m2 = st.columns(2)
     with c_m1:
         st.markdown("#### Match Score Distribution")
-        all_j = run_async(_get_all_jobs())
-        scores = [j.match_score for j in all_j if j.match_score is not None]
+        all_j = run_async(_get_all_jobs(user_id))
+        scores = [m.overall_score for _, m in all_j if m is not None]
         if scores:
             df_scores = pd.DataFrame({"Match Score": scores})
             st.bar_chart(df_scores["Match Score"].value_counts().sort_index())
@@ -733,7 +760,7 @@ with tabs[5]:
     with c_m2:
         st.markdown("#### Applications by Source")
         if all_j:
-            sources = [j.source_name for j in all_j if j.source_name]
+            sources = [j.source_name for j, _ in all_j if j.source_name]
             st.bar_chart(pd.Series(sources).value_counts())
 
 

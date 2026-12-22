@@ -50,6 +50,7 @@ yarn-error.log*
 backend/uploads/
 backend/browser_profiles/
 backend/logs/
+/logs/
 uploads/
 browser_profiles/
 test_agent_suite.db

@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, and_
+from sqlalchemy import select, func, and_, or_
 from app.api.deps import get_db, get_current_user
 from app.models.user import User
 from app.models.job import Job, JobMatch, JobStatus
@@ -13,6 +13,12 @@ from app.schemas.analytics import (
 )
 
 router = APIRouter(prefix="/analytics", tags=["Analytics"])
+
+# Sent and waiting for a reply, however it was sent.
+_APPLIED_STATES = {
+    ApplicationStatus.APPLIED, ApplicationStatus.SUBMITTED,
+    ApplicationStatus.EMAIL_SENT, ApplicationStatus.VERIFIED,
+}
 
 
 @router.get("/dashboard", response_model=AnalyticsSummaryResponse)
@@ -43,6 +49,7 @@ async def get_dashboard_analytics(
             Application.status.in_([
                 ApplicationStatus.PREPARING,
                 ApplicationStatus.PENDING_APPROVAL,
+                ApplicationStatus.REVIEW_REQUESTED,
             ]),
         )
     )
@@ -51,7 +58,7 @@ async def get_dashboard_analytics(
     applied = await db.execute(
         select(func.count(Application.id)).where(
             Application.user_id == current_user.id,
-            Application.status == ApplicationStatus.APPLIED,
+            Application.status.in_(_APPLIED_STATES),
         )
     )
     applied_count = applied.scalar() or 0
@@ -68,7 +75,7 @@ async def get_dashboard_analytics(
         select(func.count(Application.id)).where(
             Application.user_id == current_user.id,
             Application.status.in_([
-                ApplicationStatus.APPLIED,
+                *_APPLIED_STATES,
                 ApplicationStatus.INTERVIEW,
                 ApplicationStatus.OFFER,
                 ApplicationStatus.REJECTED,
@@ -129,9 +136,10 @@ async def get_dashboard_analytics(
     ]
     funnel = []
     for st, label in funnel_statuses:
+        states = _APPLIED_STATES if st == ApplicationStatus.APPLIED else {st}
         cnt_q = await db.execute(
             select(func.count(Application.id)).where(
-                Application.user_id == current_user.id, Application.status == st
+                Application.user_id == current_user.id, Application.status.in_(states)
             )
         )
         funnel.append(ApplicationFunnelItem(status=st, label=label, count=cnt_q.scalar() or 0))
@@ -178,11 +186,20 @@ async def get_funnel_stats(
     db: AsyncSession = Depends(get_db),
 ):
     summary = await get_dashboard_analytics(current_user, db)
+    approved = await db.scalar(
+        select(func.count(Application.id)).where(
+            Application.user_id == current_user.id,
+            or_(
+                Application.status == ApplicationStatus.APPROVED,
+                Application.status.in_(ApplicationStatus.sent_states()),
+            ),
+        )
+    )
     return {
         "discovered": summary.stats.total_jobs_tracked,
         "match_filtered": summary.stats.high_match_jobs_count,
         "prepared": summary.stats.applications_prepared_count,
-        "approved": summary.stats.applications_applied_count + summary.stats.interview_count,
+        "approved": approved or 0,
         "submitted": summary.stats.applications_applied_count,
     }
 

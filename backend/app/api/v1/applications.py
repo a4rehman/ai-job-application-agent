@@ -13,10 +13,21 @@ from app.schemas.application import (
     ApplicationAnswerResponse, ApplicationUpdate,
     ApprovalRequest, SubmitRequest, ApplicationStatusUpdate,
 )
+from app.ai.client import AIUnavailableError
 from app.services.application_service import application_service
 from app.services.audit_service import audit_service
 
 router = APIRouter(prefix="/applications", tags=["Applications"])
+
+
+def _valid_status(value: str) -> str:
+    status = (value or "").strip().upper()
+    if status not in ApplicationStatus.all_states():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid status '{value}'. Allowed: {sorted(ApplicationStatus.all_states())}",
+        )
+    return status
 
 
 def _enrich_response(app: Application, job: Job | None) -> dict:
@@ -153,6 +164,11 @@ async def generate_answer(
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except AIUnavailableError:
+        raise HTTPException(
+            status_code=503,
+            detail="The AI service is not available right now, so no answer was written. Try again later.",
+        )
     return answer
 
 
@@ -173,7 +189,14 @@ async def approve_application(
         )
         app = app_q.scalar_one_or_none()
         if app:
+            if app.status in ApplicationStatus.sent_states():
+                raise HTTPException(
+                    status_code=409,
+                    detail="This application was already sent and can no longer be rejected.",
+                )
             app.status = ApplicationStatus.SAVED
+            app.is_user_approved = False
+            app.approved_at = None
             if notes:
                 app.notes = notes
             await db.commit()
@@ -243,12 +266,11 @@ async def update_application_status(
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    new_status = data.status.upper()
-    valid_statuses = {s.value for s in ApplicationStatus} | {s.name for s in ApplicationStatus}
-    if new_status not in valid_statuses:
-        raise HTTPException(status_code=400, detail=f"Invalid status '{new_status}'. Allowed: {list(valid_statuses)}")
-
-    app.status = getattr(ApplicationStatus, new_status, new_status)
+    app.status = _valid_status(data.status)
+    if app.status == ApplicationStatus.PENDING_APPROVAL:
+        # Sent back to review: the earlier approval no longer counts.
+        app.is_user_approved = False
+        app.approved_at = None
     await db.commit()
     await db.refresh(app)
     job_q = await db.execute(select(Job).where(Job.id == app.job_id))
@@ -270,6 +292,8 @@ async def update_application(
         raise HTTPException(status_code=404, detail="Application not found")
 
     update_data = update.model_dump(exclude_unset=True)
+    if "status" in update_data:
+        update_data["status"] = _valid_status(update_data["status"])
     for field, value in update_data.items():
         setattr(app, field, value)
 

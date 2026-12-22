@@ -15,14 +15,13 @@ class JobAnalyzer:
             f"Job Description:\n{description[:8000]}"
         )
         
-        raw_response = await ai_client.generate_chat_completion(
-            system_prompt=JOB_ANALYSIS_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            temperature=0.1,
-            response_format_json=True
-        )
-
         try:
+            raw_response = await ai_client.generate_chat_completion(
+                system_prompt=JOB_ANALYSIS_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                temperature=0.1,
+                response_format_json=True
+            )
             data = json.loads(raw_response)
             return {
                 "required_skills": data.get("required_skills", []),
@@ -55,8 +54,8 @@ class JobAnalyzer:
             "preferred_skills": found[6:],
             "skills": found,
             "experience_years_required": years_exp,
-            "responsibilities": ["Develop software and AI solutions.", "Collaborate with cross-functional teams."],
-            "summary": f"Opportunity for {title} at technical scale."
+            "responsibilities": [],
+            "summary": ""
         }
 
 job_analyzer = JobAnalyzer()
