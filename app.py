@@ -253,10 +253,10 @@ async def _get_dashboard_metrics(user_id: int):
             if s["status"] in (JobSourceHealth.DEGRADED, JobSourceHealth.FAILED)
         ][:5]
 
-        # --- Next expected run: hourly cron fires at minute 5 ---
-        next_run = (now + timedelta(hours=1)).replace(minute=5, second=0, microsecond=0)
-        if now.minute < 5:
-            next_run = now.replace(minute=5, second=0, microsecond=0)
+        # --- Next expected run: hourly cron fires at minute 17 ---
+        next_run = (now + timedelta(hours=1)).replace(minute=17, second=0, microsecond=0)
+        if now.minute < 17:
+            next_run = now.replace(minute=17, second=0, microsecond=0)
         if active_run is not None:
             next_run = None  # a cycle is already in flight
 
