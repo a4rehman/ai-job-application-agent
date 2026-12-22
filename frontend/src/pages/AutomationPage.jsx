@@ -60,7 +60,7 @@ export function AutomationPage() {
     setRunning(true);
     try {
       const res = await api.triggerAutomationRun();
-      setStatusMsg(`Job scan completed: ${res.jobs_discovered} jobs found, ${res.matches_created} high matches evaluated.`);
+      setStatusMsg(res.message);
       setTimeout(() => setStatusMsg(''), 5000);
     } catch (err) {
       alert('Automation scan failed: ' + err.message);
@@ -243,10 +243,16 @@ export function AutomationPage() {
               >
                 <div>
                   <p className="font-semibold text-slate-200">{src.name}</p>
-                  <p className="text-[10px] text-slate-400 font-mono mt-0.5">{src.adapter_type} • {src.feed_type}</p>
+                  <p className="text-[10px] text-slate-400 font-mono mt-0.5">{src.source_type} • {src.health_status}</p>
                 </div>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-medium">
-                  Active
+                <span
+                  className={`text-[10px] px-2 py-0.5 rounded-full border font-medium ${
+                    src.is_enabled
+                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                      : 'bg-slate-800 text-slate-400 border-slate-700'
+                  }`}
+                >
+                  {src.is_enabled ? 'Active' : 'Off'}
                 </span>
               </div>
             ))}

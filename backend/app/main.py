@@ -1,8 +1,8 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
-from app.core.database import init_db
+from app.core.database import ping_database
 from app.core.logging_config import logger
 
 # API Routers
@@ -92,9 +92,12 @@ async def root():
 
 @app.get("/health")
 async def health():
+    # Always 200: this is the "process is up" check, and a restart does not fix
+    # a database outage. /ready answers 503 when the database is unreachable.
+    connected = await ping_database()
     return {
-        "status": "healthy",
-        "database": "connected",
+        "status": "healthy" if connected else "degraded",
+        "database": "connected" if connected else "unreachable",
         "project": settings.PROJECT_NAME,
         "version": settings.VERSION,
         "environment": settings.ENVIRONMENT,
@@ -102,10 +105,13 @@ async def health():
 
 
 @app.get("/ready")
-async def ready():
+async def ready(response: Response):
+    connected = await ping_database()
+    if not connected:
+        response.status_code = 503
     return {
-        "status": "ready",
-        "database": "connected",
+        "status": "ready" if connected else "not_ready",
+        "database": "connected" if connected else "unreachable",
         "ai_provider": settings.AI_PROVIDER,
         "ai_configured": bool(
             settings.GEMINI_API_KEY if settings.AI_PROVIDER == "gemini" else settings.OPENAI_API_KEY

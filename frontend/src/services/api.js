@@ -34,7 +34,11 @@ async function request(endpoint, options = {}) {
     let errorDetail = 'Request failed';
     try {
       const errJson = await response.json();
-      errorDetail = errJson.detail || JSON.stringify(errJson);
+      const detail = errJson.detail;
+      // Validation errors (422) arrive as a list of problems, not as text.
+      errorDetail = Array.isArray(detail)
+        ? detail.map((d) => `${(d.loc || []).slice(-1)[0] || 'input'}: ${d.msg}`).join('; ')
+        : detail || JSON.stringify(errJson);
     } catch {
       errorDetail = response.statusText;
     }
@@ -52,6 +56,20 @@ async function request(endpoint, options = {}) {
   const text = await response.text();
   return text ? JSON.parse(text) : null;
 }
+
+// Application statuses as the API reports them, grouped the way the screens
+// show them.
+export const APPLICATION_GROUPS = {
+  REVIEW: ['DRAFT', 'PREPARED', 'PREPARING', 'PENDING_APPROVAL', 'REVIEW_REQUESTED', 'SAVED'],
+  APPROVED: ['APPROVED', 'READY_TO_SUBMIT', 'SUBMITTING', 'SUBMISSION_STARTED'],
+  SUBMITTED: ['SUBMITTED', 'APPLIED', 'EMAIL_SENT', 'VERIFIED'],
+  NEEDS_ACTION: ['NEEDS_ACTION', 'FAILED'],
+  INTERVIEW: ['INTERVIEW', 'OFFER'],
+  REJECTED: ['REJECTED', 'WITHDRAWN', 'ARCHIVED', 'DUPLICATE_SKIPPED'],
+};
+
+export const applicationGroup = (status) =>
+  Object.keys(APPLICATION_GROUPS).find((g) => APPLICATION_GROUPS[g].includes(status)) || '';
 
 export const api = {
   // Auth

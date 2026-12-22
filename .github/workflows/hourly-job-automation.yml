@@ -2,12 +2,14 @@ name: Hourly Job Automation
 
 on:
   schedule:
-    # Every hour, at minute 5 (avoid top-of-hour contention), Asia/Karachi = UTC+5
-    - cron: '5 * * * *'
+    # Every hour, at minute 17 (avoid top-of-hour contention), Asia/Karachi = UTC+5
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 concurrency:
-  group: hourly-job-automation
+  # Renamed from hourly-job-automation: a run GitHub left queued with no jobs
+  # may still hold that group and would block every later run.
+  group: hourly-job-automation-v2
   cancel-in-progress: false
 
 env:

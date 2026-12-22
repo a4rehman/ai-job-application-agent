@@ -27,7 +27,11 @@ def _invite_ok(code: str) -> bool:
     code = (code or "").strip()
     if not code:
         return False
-    return any(hmac.compare_digest(code, valid) for valid in settings.invite_codes)
+    # Bytes, because compare_digest raises TypeError on non-ASCII strings.
+    return any(
+        hmac.compare_digest(code.encode("utf-8"), valid.encode("utf-8"))
+        for valid in settings.invite_codes
+    )
 
 
 @router.post("/register", response_model=Token)

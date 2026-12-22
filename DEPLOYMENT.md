@@ -59,9 +59,9 @@ pg_dump "$DATABASE_URL" > backup-$(date +%F).sql
 
 Workflow: `.github/workflows/hourly-job-automation.yml`
 
-- Schedule: `'5 * * * *'` (hourly at minute 5)
+- Schedule: `'17 * * * *'` (hourly at minute 17)
 - `workflow_dispatch` for manual runs
-- `concurrency` group `hourly-job-automation` with `cancel-in-progress: false`,
+- `concurrency` group `hourly-job-automation-v2` with `cancel-in-progress: false`,
   so a slow cycle is never interrupted mid-write
 - Exit codes: `0` success/skipped, `1` failed, `2` partial success
   (some work succeeded, some failed — the run is flagged but data is kept)

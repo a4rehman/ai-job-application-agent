@@ -43,6 +43,21 @@ class ApplicationStatus:
         }
 
     @classmethod
+    def all_states(cls) -> set:
+        return {
+            value for name, value in vars(cls).items()
+            if name.isupper() and isinstance(value, str)
+        }
+
+    @classmethod
+    def sent_states(cls) -> set:
+        """The application reached the employer."""
+        return {
+            cls.SUBMITTED, cls.VERIFIED, cls.EMAIL_SENT, cls.APPLIED,
+            cls.INTERVIEW, cls.OFFER,
+        }
+
+    @classmethod
     def can_submit(cls, status: str) -> bool:
         return status not in cls.terminal_states() and status not in {cls.SUBMISSION_STARTED, cls.SUBMITTING}
 

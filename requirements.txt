@@ -21,7 +21,6 @@ apscheduler>=3.10.4
 openai>=1.14.0
 playwright>=1.42.0
 python-dotenv>=1.0.1
-nest-asyncio>=1.6.0
 streamlit>=1.30.0
 pandas>=2.0.0
 plotly>=5.18.0

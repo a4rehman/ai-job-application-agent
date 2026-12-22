@@ -21,6 +21,7 @@ from app.ai.job_analyzer import job_analyzer
 from app.services.matching_engine import matching_engine
 from app.services.audit_service import audit_service
 from app.core.logging_config import logger
+from app.workers.job_monitor_worker import job_monitor_worker
 
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
 
@@ -191,15 +192,7 @@ async def create_job_manually(
     desc_hash = normalized.description_hash
 
     # Duplicate check
-    dup = await db.execute(
-        select(Job).where(
-            or_(
-                Job.description_hash == desc_hash,
-                (Job.job_url != "") & (Job.job_url == normalized.job_url),
-            )
-        )
-    )
-    if dup.scalar_one_or_none():
+    if await job_monitor_worker.find_existing_job(db, normalized) is not None:
         raise HTTPException(status_code=409, detail="This job already exists in the database")
 
     job = Job(
@@ -209,7 +202,7 @@ async def create_job_manually(
         company=normalized.company,
         location=normalized.location,
         remote_type=normalized.remote_type,
-        employment_type=normalized.employment_type,
+        employment_type=job_in.employment_type,
         salary_min=normalized.salary_min,
         salary_max=normalized.salary_max,
         currency=normalized.currency,
@@ -217,9 +210,10 @@ async def create_job_manually(
         description_hash=desc_hash,
         requirements=normalized.requirements,
         preferred_skills=normalized.preferred_skills,
-        skills=normalized.skills,
+        skills=job_in.skills or normalized.skills,
         experience_years_required=normalized.experience_years_required,
         job_url=normalized.job_url,
+        normalized_url=normalized.normalized_url,
         posted_date=normalized.posted_date,
         status=JobStatus.NEW,
     )
@@ -337,6 +331,7 @@ async def import_csv_jobs(
     new_count = 0
     dup_count = 0
     errors: list[str] = []
+    seen: set = set()  # rows of this file, which are not in the database yet
 
     for i, row in enumerate(rows):
         try:
@@ -345,17 +340,12 @@ async def import_csv_jobs(
                 errors.append(f"Row {i + 1}: Could not parse")
                 continue
 
-            dup = await db.execute(
-                select(Job).where(
-                    or_(
-                        Job.description_hash == normalized.description_hash,
-                        (Job.title.ilike(normalized.title)) & (Job.company.ilike(normalized.company)),
-                    )
-                )
-            )
-            if dup.scalar_one_or_none():
+            keys = job_monitor_worker._dedupe_keys(normalized)
+            if keys & seen or await job_monitor_worker.find_existing_job(db, normalized) is not None:
                 dup_count += 1
+                seen |= keys
                 continue
+            seen |= keys
 
             job = Job(
                 source_name="CSV Import",
@@ -374,6 +364,7 @@ async def import_csv_jobs(
                 skills=normalized.skills,
                 experience_years_required=normalized.experience_years_required,
                 job_url=normalized.job_url,
+                normalized_url=normalized.normalized_url,
                 status=JobStatus.NEW,
             )
             db.add(job)

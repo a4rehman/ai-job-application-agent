@@ -2,9 +2,10 @@ import asyncio
 import smtplib
 import uuid
 from datetime import datetime, timezone
+from email.mime.application import MIMEApplication
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -130,6 +131,8 @@ class NotificationService:
         body_text: str,
         body_html: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        attachment: Optional[Tuple[str, bytes]] = None,
+        reply_to: Optional[str] = None,
     ) -> OutboundEmail:
         """Sends an email and persists an OutboundEmail record with complete audit tracking."""
         actual_idempotency_key = idempotency_key or f"{user_id}:{application_id}:{event_id}"
@@ -170,6 +173,8 @@ class NotificationService:
             subject=subject,
             body_text=body_text,
             body_html=body_html,
+            attachment=attachment,
+            reply_to=reply_to,
         )
 
         if success:
@@ -192,20 +197,33 @@ class NotificationService:
         recipient: str,
         subject: str,
         body_text: str,
-        body_html: Optional[str] = None
+        body_html: Optional[str] = None,
+        attachment: Optional[Tuple[str, bytes]] = None,
+        reply_to: Optional[str] = None,
     ) -> tuple[bool, Optional[str], Optional[str]]:
-        """Handles physical SMTP transport."""
+        """Handles physical SMTP transport. ``attachment`` is (filename, bytes)."""
         if not settings.SMTP_HOST or not settings.SMTP_USER:
             return False, None, "SMTP credentials not configured"
 
         def _sync_send():
-            msg = MIMEMultipart("alternative")
-            msg["From"] = settings.SMTP_FROM
+            body = MIMEMultipart("alternative")
+            body.attach(MIMEText(body_text, "plain"))
+            if body_html:
+                body.attach(MIMEText(body_html, "html"))
+            if attachment:
+                filename, content = attachment
+                msg = MIMEMultipart("mixed")
+                msg.attach(body)
+                part = MIMEApplication(content)
+                part.add_header("Content-Disposition", "attachment", filename=filename)
+                msg.attach(part)
+            else:
+                msg = body
+            msg["From"] = settings.SMTP_FROM or settings.SMTP_USER
             msg["To"] = recipient
             msg["Subject"] = subject
-            msg.attach(MIMEText(body_text, "plain"))
-            if body_html:
-                msg.attach(MIMEText(body_html, "html"))
+            if reply_to:
+                msg["Reply-To"] = reply_to
 
             msg_id = f"<{uuid.uuid4()}@{settings.SMTP_HOST}>"
             msg["Message-ID"] = msg_id
@@ -214,7 +232,11 @@ class NotificationService:
             server.starttls()
             server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
             server.send_message(msg)
-            server.quit()
+            try:
+                server.quit()
+            except Exception as e:
+                # The server already accepted the message, so it was sent.
+                logger.debug(f"SMTP quit failed after sending: {e}")
             return True, msg_id, None
 
         try:

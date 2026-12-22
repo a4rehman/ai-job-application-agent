@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { api } from '../services/api';
+import { api, applicationGroup } from '../services/api';
 import {
   TrendingUp,
   Briefcase,
@@ -25,13 +25,13 @@ export function DashboardPage({ onNavigateToTab, onPrepareJob }) {
       const [kpiRes, funnelRes, jobsRes, appsRes] = await Promise.all([
         api.getKPIs().catch(() => ({})),
         api.getFunnel().catch(() => ({})),
-        api.getJobs({ limit: 5, sort_by: 'match_score' }).catch(() => ({ items: [] })),
-        api.getApplications({ status: 'READY_FOR_REVIEW', limit: 3 }).catch(() => ({ items: [] })),
+        api.getJobs({ limit: 6 }).catch(() => []),
+        api.getApplications({ limit: 200 }).catch(() => []),
       ]);
       setKpis(kpiRes);
       setFunnel(funnelRes);
-      setRecentJobs(jobsRes.items || []);
-      setPendingApprovals(appsRes.items || []);
+      setRecentJobs(jobsRes || []);
+      setPendingApprovals((appsRes || []).filter((a) => applicationGroup(a.status) === 'REVIEW'));
     } catch (err) {
       console.error('Failed to load dashboard', err);
     } finally {
@@ -64,7 +64,7 @@ export function DashboardPage({ onNavigateToTab, onPrepareJob }) {
       bg: 'bg-blue-500/10 border-blue-500/20',
     },
     {
-      title: 'High AI Matches (≥80%)',
+      title: 'High AI Matches (≥90%)',
       value: kpis?.high_matches_count ?? 0,
       sub: `${kpis?.average_match_score ?? 0}% avg score`,
       icon: Sparkles,
@@ -150,7 +150,7 @@ export function DashboardPage({ onNavigateToTab, onPrepareJob }) {
           <div className="space-y-3 pt-2">
             {[
               { label: 'Discovered', count: funnel?.discovered || kpis?.total_jobs_tracked || 0, color: 'bg-blue-500' },
-              { label: 'Match Filtered (≥75%)', count: funnel?.match_filtered || kpis?.high_matches_count || 0, color: 'bg-teal-500' },
+              { label: 'Match Filtered (≥90%)', count: funnel?.match_filtered || kpis?.high_matches_count || 0, color: 'bg-teal-500' },
               { label: 'Prepared Packages', count: funnel?.prepared || 0, color: 'bg-indigo-500' },
               { label: 'Approved by You', count: funnel?.approved || 0, color: 'bg-amber-500' },
               { label: 'Submitted to Company', count: funnel?.submitted || kpis?.applications_submitted || 0, color: 'bg-emerald-500' },
@@ -204,14 +204,14 @@ export function DashboardPage({ onNavigateToTab, onPrepareJob }) {
             </div>
           ) : (
             <div className="space-y-3">
-              {pendingApprovals.map((app) => (
+              {pendingApprovals.slice(0, 3).map((app) => (
                 <div
                   key={app.id}
                   className="p-4 bg-slate-900/80 rounded-xl border border-slate-800 flex items-center justify-between gap-4 hover:border-amber-500/30 transition-all"
                 >
                   <div>
-                    <h4 className="font-semibold text-sm text-slate-100">{app.job?.title || 'Job Application'}</h4>
-                    <p className="text-xs text-slate-400">{app.job?.company || 'Company'}</p>
+                    <h4 className="font-semibold text-sm text-slate-100">{app.job_title || 'Job Application'}</h4>
+                    <p className="text-xs text-slate-400">{app.job_company || 'Company'}</p>
                     <div className="flex items-center gap-3 mt-2 text-[11px] text-slate-400">
                       <span className="px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 font-medium border border-amber-500/20">
                         Ready For Review
@@ -250,13 +250,13 @@ export function DashboardPage({ onNavigateToTab, onPrepareJob }) {
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {recentJobs.map((job) => {
-            const score = job.match?.overall_score ?? (job.match_score ?? 80);
+            const score = job.match_details?.overall_score ?? null;
             return (
               <div key={job.id} className="glass-card p-5 rounded-xl flex flex-col justify-between space-y-4">
                 <div>
                   <div className="flex items-start justify-between gap-2">
                     <span className="text-[10px] uppercase font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
-                      {job.source || 'Direct'}
+                      {job.source_name || 'Direct'}
                     </span>
                     <span
                       className={`text-xs font-bold font-mono px-2.5 py-0.5 rounded-full border ${
@@ -267,7 +267,7 @@ export function DashboardPage({ onNavigateToTab, onPrepareJob }) {
                           : 'bg-slate-800 text-slate-400 border-slate-700'
                       }`}
                     >
-                      {Math.round(score)}% Match
+                      {score === null ? 'Not scored' : `${Math.round(score)}% Match`}
                     </span>
                   </div>
 
@@ -275,7 +275,7 @@ export function DashboardPage({ onNavigateToTab, onPrepareJob }) {
                   <p className="text-xs text-slate-400">{job.company} • {job.location || 'Remote'}</p>
 
                   <div className="mt-3 flex flex-wrap gap-1.5">
-                    {(job.skills_required || []).slice(0, 3).map((skill, sIdx) => (
+                    {(job.skills || []).slice(0, 3).map((skill, sIdx) => (
                       <span key={sIdx} className="text-[10px] px-2 py-0.5 rounded bg-slate-800/80 text-slate-300 border border-slate-700/60">
                         {skill}
                       </span>
@@ -284,9 +284,9 @@ export function DashboardPage({ onNavigateToTab, onPrepareJob }) {
                 </div>
 
                 <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between">
-                  {job.external_url ? (
+                  {job.job_url ? (
                     <a
-                      href={job.external_url}
+                      href={job.job_url}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1"
